@@ -5,6 +5,19 @@ const api = async (method, url, body) => {
   if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
   return r.json();
 };
+// Long work on the server (stills, calibration) runs as a task: start it, then poll its progress.
+// onProgress(task) sees {progress 0..1, message}; returns the task's result, or throws its error.
+const runTask = async (method, url, body, onProgress) => {
+  let task = await api(method, url, body);
+  while (task.status === "running") {
+    if (onProgress) onProgress(task);
+    await new Promise(r => setTimeout(r, 300));
+    task = await api("GET", `/api/tasks/${task.id}`);
+  }
+  if (task.status === "done") return task.result;
+  throw new Error(task.status === "cancelled" ? "cancelled" : task.message || "failed");
+};
+const cancelTask = id => id && api("POST", `/api/tasks/${id}/cancel`).catch(() => {});
 const fmtTime = t => {
   if (t == null || !isFinite(t)) return "–";
   const m = Math.floor(t / 60), s = t - m * 60;
@@ -220,21 +233,26 @@ $("#calibRefine").addEventListener("change", e => setSetting({ calib_refine: e.t
 $("#calibBtn").addEventListener("click", async () => {
   if (!S.clip) return;
   const b = $("#calibBtn"), cid = S.clip.id; b.disabled = true; b.textContent = "Calibrating…";
+  const bar = $("#calibBar"); bar.hidden = false; bar.firstElementChild.style.width = "0%";
   try {
-    const r = await api("POST", `/api/clips/${cid}/calibrate`);
+    const r = await runTask("POST", `/api/clips/${cid}/calibrate`, undefined, task => {
+      b.textContent = `Calibrating… ${Math.round(task.progress * 100)}%`;
+      bar.firstElementChild.style.width = (task.progress * 100) + "%"; bar.title = task.message;
+    });
     if (S.clip.id === cid) { S.clip.calib_refined = true; syncInspector(); }
     const st = r.stats || {};
     alert(`Calibration refined from ${st.matches_used} lens-overlap matches: ` +
       `median misalignment ${(st.before_median_inliers_px ?? 0).toFixed(2)} px → ${(st.after_median_px ?? 0).toFixed(2)} px.`);
     if (P.frameMode) requestFrame();
   } catch (e) { alert(e.message); }
-  finally { b.disabled = false; b.textContent = "Calibrate now"; }
+  finally { b.disabled = false; b.textContent = "Calibrate now"; bar.hidden = true; }
 });
 
 // ------------------------------------------------------------------------------------------
-// full-quality still at the playhead: A = current settings, B = basic stitch
+// stills at the playhead: a = current settings (full quality), n = same stitch without upscaling at native
+// resolution (quick), b = basic stitch
 // ------------------------------------------------------------------------------------------
-const still = { t: 0, which: "a", eye: "both", imgs: {}, busy: {}, info: {} };
+const still = { t: 0, which: "a", prev: "b", eye: "both", imgs: {}, busy: {}, info: {}, prog: {}, tasks: {} };
 async function loadModels() {
   try {
     const ms = await api("GET", "/api/models");
@@ -249,27 +267,39 @@ async function loadModels() {
 }
 async function fetchStill(which) {
   if (still.imgs[which] || still.busy[which]) return;
-  still.busy[which] = true; drawStill();
+  still.busy[which] = true; still.prog[which] = null; drawStill();
   const t = still.t, body = { ...S.settings, t };
   if (which === "b") body.stitch = "basic";
+  if (which === "n") body.native = true;
   try {
-    const r = await api("POST", `/api/clips/${S.clip.id}/still`, body);
+    const r = await runTask("POST", `/api/clips/${S.clip.id}/still`, body, task => {
+      if (still.t !== t) return;
+      still.tasks[which] = task.id; still.prog[which] = task;
+      if (still.which === which) drawStill();
+    });
     const img = new Image();
     img.src = r.url;
     await img.decode();
     if (still.t !== t) return;
     still.imgs[which] = img; still.info[which] = r;
-  } catch (e) { still.info[which] = { error: e.message }; }
-  finally { if (still.t === t) still.busy[which] = false; }
+  } catch (e) { if (still.t === t) still.info[which] = { error: e.message }; }
+  finally { if (still.t === t) { still.busy[which] = false; delete still.tasks[which]; } }
   drawStill();
+}
+function cancelStills() {
+  for (const id of Object.values(still.tasks)) cancelTask(id);
+  still.tasks = {};
 }
 function drawStill() {
   const img = still.imgs[still.which], info = still.info[still.which], cv = $("#stillCanvas");
   const vsr = (S.models || []).some(m => m.video && m.id === S.settings.sr_model) && still.which === "a";
-  $("#stillMsg").textContent = still.busy[still.which] ? (vsr
-      ? "Rendering full-quality frame… FlashVSR runs over the preceding frames first (about 1–3 min)"
-      : "Rendering full-quality frame… (the first one also loads the models)")
-    : info && info.error ? `Failed: ${info.error}` : "";
+  const busy = still.busy[still.which], pr = still.prog[still.which];
+  const head = vsr ? "Rendering full-quality frame (FlashVSR runs over the preceding frames first, about 1–3 min)"
+    : still.which === "n" ? "Stitching at native resolution" : still.which === "b" ? "Basic stitch" : "Rendering full-quality frame";
+  $("#stillMsg").innerHTML = busy
+    ? `<div class="still-progress"><div>${esc(head)}</div><div class="bar"><div style="width:${((pr ? pr.progress : 0) * 100).toFixed(1)}%"></div></div>` +
+      `<small>${esc(pr ? pr.message : "starting")}${pr ? ` · ${Math.round(pr.progress * 100)}%` : ""}</small></div>`
+    : info && info.error && info.error !== "cancelled" ? `Failed: ${esc(info.error)}` : "";
   if (!img) { cv.width = cv.height = 0; $("#stillInfo").textContent = ""; return; }
   const is180 = info.mode === "180", W = img.naturalWidth, H = img.naturalHeight;
   let sx = 0, sy = 0, sw = W, sh = H;
@@ -281,21 +311,25 @@ function drawStill() {
   cv.getContext("2d").drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
   $("#stillInfo").textContent = `${info.width}×${info.height} · ${info.stitch} · ${info.seconds.toFixed(1)} s`;
 }
-function openStill() {
+function openStill(which = "a") {
   if (!S.clip || !S.settings) return;
   pause();
-  Object.assign(still, { t: curTime(), imgs: {}, busy: {}, info: {}, which: "a" });
-  $("#stillWhich").querySelectorAll("button").forEach(b => b.classList.toggle("on", b.dataset.v === "a"));
+  cancelStills();
+  Object.assign(still, { t: curTime(), imgs: {}, busy: {}, info: {}, prog: {}, tasks: {}, which, prev: "b" });
+  $("#stillWhich").querySelectorAll("button").forEach(b => b.classList.toggle("on", b.dataset.v === which));
   $("#stillTitle").textContent = `${S.clip.name} @ ${fmtTime(still.t)}`;
   $("#stillView").classList.add("fit");
   $("#stillDlg").showModal();
-  fetchStill("a");
+  fetchStill(which);
 }
-$("#stillBtn").addEventListener("click", openStill);
+$("#stillBtn").addEventListener("click", () => openStill("a"));
+$("#stitchStillBtn").addEventListener("click", () => openStill("n"));
 $("#stillClose").addEventListener("click", () => $("#stillDlg").close());
+$("#stillDlg").addEventListener("close", () => { cancelStills(); still.t = -1; });   // stop work nobody will see
 $("#stillWhich").addEventListener("click", e => {
   const v = e.target.dataset.v; if (!v) return;
   $("#stillWhich").querySelectorAll("button").forEach(b => b.classList.toggle("on", b === e.target));
+  if (v !== still.which) still.prev = still.which;
   still.which = v; fetchStill(v); drawStill();
 });
 $("#stillEye").addEventListener("click", e => {
@@ -315,7 +349,7 @@ $("#stillView").addEventListener("click", e => {
 $("#stillDlg").addEventListener("keydown", e => {
   if (e.key === "Tab") {
     e.preventDefault();
-    $("#stillWhich").querySelector(`[data-v="${still.which === "a" ? "b" : "a"}"]`).click();
+    $("#stillWhich").querySelector(`[data-v="${still.prev}"]`).click();      // A/B: the last two viewed
   }
 });
 
@@ -453,7 +487,7 @@ document.addEventListener("keydown", e => {
   else if (e.key === "ArrowLeft") { pause(); seek(curTime() - step); }
   else if (e.key === "i" || e.key === "I") $("#setIn").click();
   else if (e.key === "o" || e.key === "O") $("#setOut").click();
-  else if (e.key === "s" || e.key === "S") openStill();
+  else if (e.key === "s" || e.key === "S") openStill(e.shiftKey ? "n" : "a");
   else if (e.key === "[") seek(S.settings.start || 0);
   else if (e.key === "]") seek(S.settings.end ?? dur());
 });
@@ -500,7 +534,7 @@ async function openClip(id) {
   pano.hasFrame = false;
   showPanoMsg(""); showBanner(null);
   // tells the server to drop other clips' queued preview builds and to index this clip's keyframes
-  api("POST", `/api/clips/${id}/open`).catch(() => {});
+  api("POST", `/api/clips/${id}/open`).catch(() => {}).finally(() => pollJobs());
   if (c.has_proxy) { loadProxy(); return; }
   // frame by frame straight away; the preview video is built in the background when it is quick,
   // otherwise on request (with an estimate of how long it takes)
@@ -554,8 +588,21 @@ async function pollJobs() {
       else if ($("#proxyBar")) { $("#proxyBar").style.width = (pj.progress * 100) + "%"; $("#proxyMsg").textContent = pj.message; }
     }
   }
-  const active = S.jobs.some(j => j.status === "running" || j.status === "queued");
+  const kfBusy = await pollKeyframes();
+  const active = kfBusy || S.jobs.some(j => j.status === "running" || j.status === "queued");
   pollTimer = setTimeout(pollJobs, active ? 1000 : 5000);
+}
+// how far the open clip's keyframe index has got (timeline clicks within it show a frame at once)
+async function pollKeyframes() {
+  const el = $("#trackKf");
+  if (!S.clip || !P.frameMode) { el.hidden = true; return false; }
+  const cid = S.clip.id;
+  let k;
+  try { k = await api("GET", `/api/clips/${cid}/keyframes`); } catch { return false; }
+  if (!S.clip || S.clip.id !== cid || !k.active || k.done) { el.hidden = true; return !!(k && k.active && !k.done); }
+  el.hidden = false; el.style.width = (100 * Math.min(1, k.upto / dur())) + "%";
+  el.title = `Indexing keyframes for quick seeking: ${fmtTime(k.upto)} of ${fmtTime(dur())}`;
+  return true;
 }
 function renderJobs() {
   const list = S.jobs.filter(j => j.kind === "render" || j.status === "error");

@@ -110,3 +110,7 @@ label.check { display: flex; gap: 8px; align-items: center; margin: 6px 0; color
 .banner .bar { flex: 1; margin: 0; }
 .banner b { color: var(--text); font-weight: 500; }
 .badge.warn { color: var(--accent2); }
+
+.track .kf { position: absolute; left: 0; bottom: 0; height: 3px; background: rgba(255,255,255,.28); border-radius: 0 2px 2px 0; pointer-events: none; transition: width .5s; }
+.still-progress { width: min(420px, 80%); text-align: center; }
+.still-progress .bar { margin: 10px 0 6px; }

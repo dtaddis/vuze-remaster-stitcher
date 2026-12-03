@@ -51,7 +51,28 @@ ap.add_argument("--segment", type=int, default=8, help="flashvsr-plus: latents p
 ap.add_argument("--max-mp", type=float, default=3.7, help="flashvsr-plus: max output megapixels per spatial tile")
 ap.add_argument("--cq", type=int, default=12)
 ap.add_argument("--out", required=True)
+ap.add_argument("--parent-pid", type=int, default=0, help="exit when this process (the app) exits")
 a = ap.parse_args()
+
+
+def _exit_with_parent(pid: int):
+    """Quit if the app that started us goes away (editor closed, render killed): otherwise this keeps the GPU
+    busy for minutes with nobody waiting. Our ffmpeg pipes then break and those exit too."""
+    if not pid or os.name != "nt":
+        return
+    import ctypes
+    k32 = ctypes.windll.kernel32
+    h = k32.OpenProcess(0x00100000, False, pid)              # SYNCHRONIZE
+    if not h:
+        os._exit(3)                                           # already gone
+    def wait():
+        k32.WaitForSingleObject(h, 0xFFFFFFFF)
+        print("parent process exited; stopping", flush=True)
+        os._exit(3)
+    threading.Thread(target=wait, daemon=True).start()
+
+
+_exit_with_parent(a.parent_pid)
 
 out_dir = Path(a.out)
 out_dir.mkdir(parents=True, exist_ok=True)

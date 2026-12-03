@@ -184,7 +184,7 @@ class FlashVSRSource:
                    "--frames", str(self.frames), "--fps", self.fps, "--codec", video_info(self.video).get("codec") or "h264",
                    "--width", str(self.width),
                    "--height", str(self.height), "--scale", str(self.p["scale"]), "--out-scale", str(self.SCALE),
-                   "--chunk", str(self.chunk), "--out", str(self.dir / f"s{s}")]
+                   "--chunk", str(self.chunk), "--out", str(self.dir / f"s{s}"), "--parent-pid", str(os.getpid())]
             env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
             proc = subprocess.Popen(cmd, cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     env=env, creationflags=NO_WINDOW, text=True, errors="replace")

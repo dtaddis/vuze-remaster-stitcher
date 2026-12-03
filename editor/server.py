@@ -21,7 +21,7 @@ from fastapi.staticfiles import StaticFiles
 
 from vuze.ffmpeg import video_info
 from vuze.pipeline import (REFINED_DIR, Cancelled, Clip, FramePreview, KeyframeIndex, RenderSettings, find_clips,
-                           output_name,
+                           native_eye_width, output_name,
                            proxy_settings, render, resolve_calib, still)
 from vuze import flashvsr
 from vuze.sr import available_models
@@ -214,12 +214,61 @@ class Jobs:
             job["finished"] = time.time()
 
 
+class Tasks:
+    """Interactive work the editor waits on (stills, calibration): runs at once on its own thread, reports
+    progress, can be cancelled; the editor polls /api/tasks/{id}."""
+
+    def __init__(self):
+        self.tasks: dict[str, dict] = {}
+        self.cancels: dict[str, threading.Event] = {}
+
+    def start(self, kind: str, fn, lock: threading.Lock | None = None) -> dict:
+        tid = uuid.uuid4().hex[:8]
+        task = {"id": tid, "kind": kind, "status": "running", "progress": 0.0, "message": "starting",
+                "result": None, "created": time.time()}
+        cancel = self.cancels[tid] = threading.Event()
+        self.tasks[tid] = task
+
+        def prog(p, m):                 # never raises: work checks `cancel` itself where it is safe to stop
+            task.update(progress=float(p), message=m)
+
+        def run():
+            try:
+                if lock is not None and not lock.acquire(blocking=False):
+                    task["message"] = "waiting for the previous still to finish"
+                    while not lock.acquire(timeout=0.25):
+                        if cancel.is_set():
+                            raise Cancelled()
+                try:
+                    task.update(result=fn(prog, cancel), status="done", progress=1.0, message="done")
+                finally:
+                    if lock is not None:
+                        lock.release()
+            except (Cancelled, InterruptedError):
+                task.update(status="cancelled", message="cancelled")
+            except Exception as e:  # noqa: BLE001 - report any failure to the UI
+                traceback.print_exc()
+                task.update(status="error", message=str(e)[-600:])
+        threading.Thread(target=run, daemon=True).start()
+        for old in sorted(self.tasks.values(), key=lambda x: x["created"])[:-50]:
+            if old["status"] != "running":
+                self.tasks.pop(old["id"], None)
+                self.cancels.pop(old["id"], None)
+        return task
+
+    def cancel(self, tid: str):
+        if tid in self.cancels:
+            self.cancels[tid].set()
+
+
 # ----------------------------------------------------------------------------------------------
 # app
 # ----------------------------------------------------------------------------------------------
 app = FastAPI(title="Vuze Remaster Editor")
 lib = Library()
 jobs = Jobs()
+tasks = Tasks()
+_HEAVY_STILL = threading.Lock()        # depth / FlashVSR stills one at a time (a FlashVSR still needs ~20 GB)
 
 
 def state() -> dict:
@@ -360,10 +409,39 @@ def lib_fps(c: Clip) -> float:
 
 @app.post("/api/clips/{cid}/calibrate")
 def calibrate(cid: str):
-    """Self-calibrate now (also happens automatically before rendering when needed)."""
+    """Self-calibrate now (also happens automatically before rendering when needed). Returns a task."""
     c = lib.get(cid)
-    out = resolve_calib(c, "on")
-    return {"path": out, "stats": load_json(Path(out), {}).get("stats")}
+
+    def work(prog, cancel):
+        def cal_prog(f, m):
+            if cancel.is_set():
+                raise Cancelled()
+            prog(f, m)
+        out = resolve_calib(c, "on", progress=cal_prog)
+        return {"path": out, "stats": load_json(Path(out), {}).get("stats")}
+    return tasks.start("calibrate", work)
+
+
+@app.get("/api/tasks/{tid}")
+def get_task(tid: str):
+    if tid not in tasks.tasks:
+        raise HTTPException(404, "unknown task")
+    return tasks.tasks[tid]
+
+
+@app.post("/api/tasks/{tid}/cancel")
+def cancel_task(tid: str):
+    tasks.cancel(tid)
+    return {"ok": True}
+
+
+@app.get("/api/clips/{cid}/keyframes")
+def keyframe_progress(cid: str):
+    """How far the keyframe index of this clip has got (the editor shades the timeline with it)."""
+    kf = keyframes.get(cid)
+    if kf is None:
+        return {"active": False}
+    return {"active": True, "done": kf.done, "upto": kf.times[-1] if kf.times else 0.0, "count": len(kf.times)}
 
 
 @app.post("/api/clips/{cid}/render")
@@ -390,9 +468,9 @@ def list_models():
 
 @app.post("/api/clips/{cid}/still")
 def make_still(cid: str, body: dict = Body(...)):
-    """Full-quality single frame at body["t"] with the clip's settings (overridable), as SBS/OU JPEG."""
-    import cv2
-    import torch
+    """Full-quality single frame at body["t"] with the clip's settings (overridable), as SBS/OU JPEG.
+    body["native"]: the same stitch without upscaling, at the lenses' native resolution (seconds, not minutes).
+    Returns a task; its result has the image's url."""
     c = lib.get(cid)
     if c.calib is None:
         raise HTTPException(400, "no calibration file for this clip")
@@ -401,19 +479,37 @@ def make_still(cid: str, body: dict = Body(...)):
         if k in SETTING_KEYS:
             setattr(s, k, v)
     t = float(body.get("t", 0.0))
-    t0 = time.time()
-    L, R = still(c.video, resolve_calib(c, s.calib_refine), t, s)
-    secs = time.time() - t0
-    frame = torch.cat([L, R], dim=2 if s.mode == "180" else 1)
-    img = (frame.clamp(0, 1).permute(1, 2, 0) * 255 + 0.5).byte().cpu().numpy()[..., ::-1]
-    tag = f"{s.stitch}{'_' + Path(s.sr_model).stem if (s.sr_model and s.stitch == 'hq') else ''}"
-    name = f"{cid}_{t:.3f}_{s.mode}_{s.yaw:.1f}_{s.pitch:.1f}_{s.roll:.1f}_{s.eye_width}_{tag}.jpg"
-    cv2.imwrite(str(STILLS / name), img, [cv2.IMWRITE_JPEG_QUALITY, 93])
-    olds = sorted(STILLS.glob("*.jpg"), key=lambda p: p.stat().st_mtime)
-    for p in olds[:-40]:
-        p.unlink(missing_ok=True)
-    return {"url": f"/api/stills/{name}", "seconds": secs, "stitch": tag, "mode": s.mode,
-            "width": img.shape[1], "height": img.shape[0]}
+
+    def work(prog, cancel):
+        import cv2
+        import torch
+        t0 = time.time()
+        calibrated = []
+
+        def cal_prog(f, m):
+            if cancel.is_set():
+                raise Cancelled()               # in-process, safe to stop between steps
+            calibrated.append(1)
+            prog(0.4 * f, m)
+        calib = resolve_calib(c, s.calib_refine, progress=cal_prog)
+        if body.get("native"):
+            s.sr_model, s.eye_width = None, native_eye_width(calib, s.mode)
+        lo = 0.4 if calibrated else 0.0
+        L, R = still(c.video, calib, t, s, progress=lambda f, m: prog(lo + (1 - lo) * f, m), cancel=cancel)
+        secs = time.time() - t0
+        prog(0.98, "saving")
+        frame = torch.cat([L, R], dim=2 if s.mode == "180" else 1)
+        img = (frame.clamp(0, 1).permute(1, 2, 0) * 255 + 0.5).byte().cpu().numpy()[..., ::-1]
+        tag = f"{s.stitch}{'_' + Path(s.sr_model).stem if (s.sr_model and s.stitch == 'hq') else ''}"
+        name = f"{cid}_{t:.3f}_{s.mode}_{s.yaw:.1f}_{s.pitch:.1f}_{s.roll:.1f}_{s.eye_width}_{tag}.jpg"
+        cv2.imwrite(str(STILLS / name), img, [cv2.IMWRITE_JPEG_QUALITY, 93])
+        olds = sorted(STILLS.glob("*.jpg"), key=lambda p: p.stat().st_mtime)
+        for p in olds[:-40]:
+            p.unlink(missing_ok=True)
+        return {"url": f"/api/stills/{name}", "seconds": secs, "stitch": tag, "mode": s.mode,
+                "width": img.shape[1], "height": img.shape[0]}
+    # the basic stitch is light and quick; depth and FlashVSR stills queue behind each other
+    return tasks.start("still", work, lock=None if s.stitch == "basic" else _HEAVY_STILL)
 
 
 @app.get("/api/stills/{name}")
@@ -445,6 +541,16 @@ def reveal(body: dict = Body(...)):
     else:
         raise HTTPException(404)
     return {"ok": True}
+
+
+@app.middleware("http")
+async def revalidate_static(request, call_next):
+    """The page's own files: browsers must check for a newer version each time (cheap: 304 when unchanged),
+    or after an update they can mix an old index.html with a new app.js."""
+    resp = await call_next(request)
+    if not request.url.path.startswith("/api/"):
+        resp.headers.setdefault("Cache-Control", "no-cache")
+    return resp
 
 
 app.mount("/", StaticFiles(directory=Path(__file__).parent / "static", html=True), name="static")

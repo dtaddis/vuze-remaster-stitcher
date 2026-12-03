@@ -442,14 +442,18 @@ def _flashvsr_prepass(st, rig, clip_video, info, start, dur, n_frames, s, progre
 
 
 @torch.no_grad()
-def still(clip_video: str, calib: str, t: float, s: RenderSettings) -> tuple[torch.Tensor, torch.Tensor]:
+def still(clip_video: str, calib: str, t: float, s: RenderSettings,
+          progress: Callable[[float, str], None] | None = None,
+          cancel: threading.Event | None = None) -> tuple[torch.Tensor, torch.Tensor]:
     """Stitch the single frame at time t with settings s; returns (L, R) (3,H,W) float on the GPU."""
     from .video import StreamReader
+    prog = progress or (lambda f, m: None)
     info = video_info(clip_video)
     fw, fh = info["width"], info["height"]
     t = min(max(0.0, t), max(0.0, info["duration"] - 2 / info["fps"]))
     if s.stitch == "hq" and is_flashvsr(s.sr_model):
-        return _still_flashvsr(clip_video, calib, t, s, info)
+        return _still_flashvsr(clip_video, calib, t, s, info, prog, cancel)
+    prog(0.05, "decoding the frame")
     readers = [StreamReader(clip_video, i, fw, fh, t, 1.5 / info["fps"]) for i in range(2)]
     try:
         bufs = [r.read() for r in readers]
@@ -463,24 +467,37 @@ def still(clip_video: str, calib: str, t: float, s: RenderSettings) -> tuple[tor
         key = (calib, s.mode, s.eye_width, s.yaw, s.pitch, s.roll, s.stitch, s.ipd_mm, s.flow_refine, s.sr_model, s.sr_strength)
         st = _STILL_CACHE.get(key)
         if st is None:
-            for k in [k for k in _STILL_CACHE if k[6] == s.stitch]:   # keep one per stitch kind (A/B)
+            prog(0.25, "loading the stitcher" + (" and its models" if s.stitch == "hq" else ""))
+            # keep one per kind (stitch, upscaled or not), so the editor's still variants don't evict each other
+            for k in [k for k in _STILL_CACHE if (k[6], k[9] is None) == (s.stitch, s.sr_model is None)]:
                 del _STILL_CACHE[k]
             st = _STILL_CACHE[key] = make_stitcher(load_rig(calib, LAYOUT), s)
         elif hasattr(st, "reset"):
             st.reset()
+        prog(0.6, "stitching" + (" (depth, flow, upscaling)" if s.sr_model and s.stitch == "hq"
+                                 else " (depth and flow)" if s.stitch == "hq" else ""))
         L, R = st(streams)
         torch.cuda.synchronize()
     return L, R
 
 
 _STILL_CACHE: dict = {}
+
+
+def native_eye_width(calib: str, mode: str) -> int:
+    """Eye width matching the lenses' own resolution: their focal length (pixels per radian at the lens
+    centre, ~547 on Vuze, i.e. ~9.5 px per degree) spread over the eye's 180 or 360 degrees, to 16 px."""
+    import numpy as np
+    f = float(np.mean([c.K[0, 0] for c in load_rig(calib, LAYOUT).cams]))
+    return int(round(f * math.pi * (1 if mode == "180" else 2) / 16)) * 16
 FVSR_STILL_HISTORY = 16                               # frames of history FlashVSR sees before a still
 
 
-def _still_flashvsr(clip_video, calib, t, s, info):
+def _still_flashvsr(clip_video, calib, t, s, info, prog=lambda f, m: None, cancel=None):
     """A still with video SR: FlashVSR runs over the frames leading up to t (it needs history), then the
     last one is stitched with that detail."""
     from .flashvsr import FlashVSRSource, used_tiles
+    prog(0.01, "finding the lenses this view uses")
     fps = info["fps"]
     t0 = max(0.0, t - FVSR_STILL_HISTORY / fps)
     n = int(round((t - t0) * fps)) + 1
@@ -494,7 +511,13 @@ def _still_flashvsr(clip_video, calib, t, s, info):
                          info["width"], info["height"], used_tiles(rig, cams))
     with GPU_LOCK:
         torch.cuda.empty_cache()
-    src.prepare()
+    if cancel is not None and cancel.is_set():
+        raise Cancelled()
+    try:
+        src.prepare(progress=lambda f, m: prog(0.05 + 0.85 * f, m), cancel=cancel)
+    except InterruptedError:
+        raise Cancelled()
+    prog(0.92, "stitching with the upscaled detail")
     src.open(skip=n - 1)
     st.sr_source = src
     frames = _decode_at(clip_video, info, t0, n)         # same seek as the pre-pass: last = frame at t

@@ -41,7 +41,7 @@ The editor opens at http://127.0.0.1:8180.
   - **Calib.**: *Auto* refines the lens calibration from the footage only when it is borrowed; *Refine from footage* does it for any clip (on the test clips it cut the median lens-to-lens misalignment from ~1.3 px to ~0.25 px); **Calibrate now** runs it immediately (1–2 min, cached in `work/calib/`).
   - **IPD** sets the stereo strength.
   - **Basic (fast)** is the old real-time blend.
-  - **Full-quality still at playhead** (**S**) renders the current frame with these settings. **Tab** flips between it and the basic stitch for A/B comparison; click to toggle between fit and 100%.
+  - **Full-quality still at playhead** (**S**) renders the current frame with these settings, upscaling included. **Stitched still (no upscale)** (**Shift+S**) is the same stitch without upscaling, at the lenses' native resolution (~1700 px per eye for VR180): seconds rather than minutes. The still window switches between those and the basic stitch; **Tab** flips between the last two viewed for A/B comparison; click to toggle between fit and 100%. Stills and **Calibrate now** show a progress bar; closing the still window cancels a still that is still rendering.
 - **Render**: queues a full-quality render of the in–out range on the GPU. Output files go to `output/<shoot>/` and are named for VR players, e.g. `HET_0001_180_LR_5760x2880.mp4`. They also carry standard spherical/stereo metadata (st3d/sv3d) for YouTube and players that read it.
 
 Settings are saved per clip in `work/editor/projects/`.
