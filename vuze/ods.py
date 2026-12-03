@@ -32,6 +32,7 @@ class OdsRenderer:
         self.used: set[int] = set()        # cameras that contributed to any render so far
         self.lowfreq_blend = os.environ.get("VUZE_LOWFREQ", "1") == "1"
         self.quality_k = float(os.environ.get("VUZE_QK", "3"))
+        self.consensus_tau = float(os.environ.get("VUZE_CONSENSUS", "0.12"))
         # off-axis falloff: lens sharpness and colour fall off strongly towards the fisheye edge
         tf = os.environ.get("VUZE_THETA", "60,90").split(",")
         self.theta_fade = (math.radians(float(tf[0])), math.radians(float(tf[1])))
@@ -151,12 +152,19 @@ class OdsRenderer:
         small_w = F.interpolate(Wst[:, None], size=(h, w), mode="area")            # (n,1,h,w)
         cov = (small_w > 1e-4).float()
         small_i = torch.stack([F.interpolate(imgs[kk][None], size=(h, w), mode="area")[0] for kk in keys])  # (n,3,h,w)
-        # each camera's low-pass, by normalised convolution over its own coverage
-        low_i = blur(small_i * cov) / blur(cov).clamp(min=1e-4)
-        sharp = (small_w * low_i).sum(0) / small_w.sum(0).clamp(min=1e-6)
+        wn = small_w / small_w.sum(0, keepdim=True).clamp(min=1e-6)
+        sharp = (wn * small_i).sum(0, keepdim=True)
+        # each camera's colour *offset* from the composite, estimated only where the difference is smooth:
+        # content differences (parallax around near objects) are high-frequency and are excluded, so a
+        # neighbour's view of a person can't bleed in as a soft glow
+        d = (small_i - sharp) * cov
+        hp = (d - F.avg_pool2d(d, 5, 1, 2)).abs().amax(1, keepdim=True)
+        g = torch.exp(-(hp / 0.03) ** 2) * cov * (d.abs().amax(1, keepdim=True) < 0.2).float()
+        bias = blur(d * g) / blur(g).clamp(min=1e-3)
         wide_w = blur(small_w) * cov
-        wide = (wide_w * low_i).sum(0) / wide_w.sum(0).clamp(min=1e-6)
-        delta = torch.where(small_w.sum(0) > 1e-4, wide - sharp, torch.zeros_like(wide))
+        wide_n = wide_w / wide_w.sum(0, keepdim=True).clamp(min=1e-6)
+        delta = ((wide_n - wn) * bias).sum(0)
+        delta = torch.where(small_w.sum(0) > 1e-4, delta, torch.zeros_like(delta))
         return F.interpolate(delta[None], size=(H, W), mode="bilinear", align_corners=False)[0]
 
     def _flow_blend(self, out, keys, imgs, Wst, max_side: int = 1024, margin: int = 64, max_flow_px: float = 40.0):
@@ -208,6 +216,14 @@ class OdsRenderer:
                     return F.grid_sample(img[None], g, mode="bilinear", padding_mode="border", align_corners=False)[0]
                 Iaw = warp(Ia_f, gx - tb * fl[0], gy - tb * fl[1])
                 Ibw = warp(Ib_f, gx + (1 - tb) * fl[0], gy + (1 - tb) * fl[1])
+                # Where the aligned cameras still disagree (disocclusion at a silhouette: one sees the person,
+                # the other the background behind its edge; flow can't match those) averaging gives a
+                # see-through ghost. There, narrow the transition to a short switch at the middle of the
+                # overlap instead (each side shows its own, parallax-correct camera).
+                if self.consensus_tau > 0:
+                    dis = F.avg_pool2d((Iaw - Ibw).abs().amax(0)[None, None], 7, 1, 3)[0, 0]
+                    agree = torch.exp(-(dis / self.consensus_tau) ** 2)
+                    tb = agree * tb + (1 - agree) * _smoothstep(0.4, 0.6, tb)
                 blended = (1 - tb)[None] * Iaw + tb[None] * Ibw
                 z = zone[y0:y1, x0:x1]
                 out[:, y0:y1, x0:x1] = torch.where(z[None], blended, out[:, y0:y1, x0:x1])

@@ -65,6 +65,9 @@ class Upscaler:
         self.model = self.model.to(memory_format=torch.channels_last)   # ~2x faster convs on tensor cores
         self.tile, self.overlap = tile, overlap
         self.multiple = getattr(desc, "size_requirements", None)
+        # convolutional models (ESRGAN family) can take a whole lens tile at once; others go through
+        # overlapping patches
+        self.whole_tiles = desc.architecture.id in ("ESRGAN", "RealESRGAN", "Compact", "RealCUGAN", "SPAN")
 
     @torch.no_grad()
     def __call__(self, img: torch.Tensor) -> torch.Tensor:
@@ -117,12 +120,17 @@ def upscale_stream_detail(up: Upscaler, stream: torch.Tensor, tiles=None) -> tor
     src = torch.stack([stream[:, r * TILE_H:(r + 1) * TILE_H, c * TILE_W:(c + 1) * TILE_W] for r, c in tiles])
     x = src.half() if up.half else src
     x = x.contiguous(memory_format=torch.channels_last)
-    with torch.backends.cudnn.flags(enabled=True, benchmark=True):     # fixed tile shapes: autotune once
-        sr = up.model(x).float().clamp_(0, 1)
-    base = F.interpolate(src, scale_factor=s, mode="bicubic", align_corners=False)
-    det = sr - base
+    # one tile at a time: a batch of 4 at 2x output size needs ~15 GB of activations, and running near
+    # the VRAM limit makes Windows spill to system memory (renders slow down 10-100x)
     for i, (r, c) in enumerate(tiles):
-        out[:, r * TILE_H * s:(r + 1) * TILE_H * s, c * TILE_W * s:(c + 1) * TILE_W * s] = det[i]
+        if up.whole_tiles:
+            with torch.backends.cudnn.flags(enabled=True, benchmark=True):     # fixed tile shape: autotune once
+                sr = up.model(x[i:i + 1]).float().clamp_(0, 1)[0]
+        else:                                                                  # transformers: attention memory
+            sr = up(src[i]).clamp_(0, 1)
+        base = F.interpolate(src[i:i + 1], scale_factor=s, mode="bicubic", align_corners=False)[0]
+        out[:, r * TILE_H * s:(r + 1) * TILE_H * s, c * TILE_W * s:(c + 1) * TILE_W * s] = sr - base
+        del sr, base
     return out
 
 

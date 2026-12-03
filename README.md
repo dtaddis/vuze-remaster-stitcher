@@ -37,3 +37,20 @@ uv run python tools/render.py "H:\...\HET_0001\HET_0001.MP4" --mode 180 --eye-wi
 ```
 
 `--hq` selects the depth + flow stitch (`--no-flow`, `--ipd 64`). `--sr` names a model from `work/models/sr/` (`realesrgan-x2`, or the file name of any spandrel-compatible model), and `--sr-strength` scales its detail.
+
+Speed on an RTX 4090, VR180 at 3840 per eye: about 3.2 s/frame for `--hq` and 6.3 s/frame with `--sr`. The basic stitch runs in real time.
+
+Tuning knobs for experiments (environment variables):
+- `VUZE_QK`: how strongly lens-edge quality beats ray proximity (default 3).
+- `VUZE_THETA`: the lens fade range in degrees (default `60,90`).
+- `VUZE_LOWFREQ=0`: turns off the two-band colour blend.
+- `VUZE_OCCLUSION=1`: turns on the experimental occlusion test.
+- `VUZE_MCF`: strength of the motion-compensated temporal filter (default 0.6; 0 turns it off).
+- `VUZE_CONSENSUS`: disagreement threshold for the seam switch (default 0.12; 0 turns it off).
+- `VUZE_VRAM_FRACTION`: GPU memory cap (default 0.7).
+
+Debug tools:
+- `tools/seam_map.py`: shows where lenses are blended.
+- `tools/cam_debug.py`: per-lens contributions to a crop.
+- `tools/warp_error.py`: temporal stability for moving-camera footage.
+- `tools/flicker.py`: temporal stability for tripod footage.

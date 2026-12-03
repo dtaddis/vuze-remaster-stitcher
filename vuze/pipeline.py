@@ -122,7 +122,8 @@ class RenderSettings:
         from .hq import HQOptions
         return HQOptions(ipd_mm=self.ipd_mm, flow_refine=self.flow_refine,
                          occlusion=os.environ.get("VUZE_OCCLUSION", "0") == "1",
-                         sr_model=self.sr_model or None, sr_strength=self.sr_strength)
+                         sr_model=self.sr_model or None, sr_strength=self.sr_strength,
+                         temporal_denoise=float(os.environ.get("VUZE_MCF", "0.6")))
 
     def out_size(self) -> tuple[int, int]:
         w = self.eye_width

@@ -57,14 +57,25 @@ decode (to float) → deblock/denoise + temporal 2× SR per view → stereo deta
 - **M0 (done):** decode, tile layout, calibration loader, fisheye model and a baseline per-eye stitch. 360 over-under and VR180 side-by-side from a single frame (`tools/stitch_frame.py`).
 - **M1 (done):** video pipeline. NVDEC decode → PyTorch `grid_sample` stitch → 10-bit HEVC/AV1 via NVENC, with audio and st3d/sv3d metadata. Runs at about 20 fps for 7680×3840.
 - **M1.5 (done, brought forward):** web editor (`uv run python -m editor`). Library scan, a 360 proxy, aiming the VR180 direction (yaw/pitch/roll) by click or drag, in/out trim, a stereo/anaglyph/headset preview and a render queue.
-- **M2 (colour done):** photometric matching fitted from the footage itself: shared lens vignetting plus per-camera RGB gains, solved from stereo correspondences and refreshed every 15 frames. Still to do: horizon levelling from the IMU.
+- **M2 (colour done):** photometric matching fitted from the footage itself: shared lens vignetting plus a per-camera RGB gain *and tone-curve exponent*, solved from stereo correspondences and refreshed every 15 frames. A gain alone, fitted on midtones, tinted near-white sky because the cameras' in-camera tone curves differ.
+  - On top of that, a two-band blend: low frequencies cross between lenses over ~6°, so residual colour differences (flare, local vignetting error) fade out instead of forming edges.
+  - Clipped highlights are down-weighted in favour of lenses that are not clipped there, and kept neutral.
+  - Still to do: horizon levelling from the IMU.
 - **M3 (done):** depth + ODS stitcher (`vuze/hq.py`).
   - Per frame: RAFT disparity on 8 virtual stereo pairs (4 real ~60 mm pairs plus 4 ~41 mm pairs across neighbouring lenses), a left-right consistency check, then fusion into a 360 range panorama.
   - The range panorama is guided-filtered against a colour render so depth edges follow object edges, then smoothed over time where the scene is still.
   - Rendering: true omni-directional stereo, so every output column has correct parallax for its own direction rather than only on the 4 lens axes. Camera blending favours the lens closest to each eye ray. Optical-flow alignment of the two contributing lenses removes residual seam ghosting in the ±60° latitude band.
   - Result on HET_0001: correct disparity sign in every 22.5° sector, vertical disparity p90 down from 3.6 px to 1.35 px, and no ghosting of nearby people.
+  - Camera choice: each lens's weight is proximity × quality³, where quality falls off towards the fisheye edge. Lenses seeing a point from their extreme edge no longer win on proximity alone. Those edges see things right next to the rig (tent straps, the operator) that the depth map can't know about.
+  - Directions only the outermost sensor pixels see (the zenith, where the 1600×1088 tile crops the image circle) are filled smoothly instead of showing purple fringes. The nadir under the rig is filled the same way.
+  - The 2017 calibration file format (no `CamCenter`, Kannala–Brandt vector) is supported.
+  - Lens seams with moving people: where two lenses are blended and optical flow can't align them (a disocclusion at a silhouette), the transition narrows to a short switch instead of a 50/50 average, so there's no see-through ghost.
+  - The two-band colour blend estimates each lens's colour *offset* only from the smooth part of its difference to the composite, so near objects in a neighbouring lens can't bleed in as a glow.
+  - GPU memory: SR runs one lens tile at a time (peak 17 → 8 GB), and the process caps its allocator at 70% of VRAM (an out-of-memory frame is retried after flushing the cache) (`VUZE_VRAM_FRACTION`). Near the VRAM limit, Windows silently spills into system memory and a render slows 10-100×; this showed up with ComfyUI sharing the card.
+  - Known limits: a blown sky stays slightly brighter where one lens is clipped and its neighbour isn't. The experimental occlusion z-buffer (`VUZE_OCCLUSION=1`) is still worse than no occlusion test.
 - **M4 (done, open models):** Real-ESRGAN 2× (any spandrel-supported model dropped into `work/models/sr/`) runs on the 8 native views.
   - It is applied as a *detail layer* (SR − bicubic), so colour and geometry come only from the original pixels.
   - Both eyes take their detail from the lens nearest the *centre* ray through each 3D point, so invented texture is identical in L and R and sits at the correct depth (no stereo rivalry).
-  - The detail is temporally smoothed where the scene is static, to stop GAN shimmer.
+  - Motion-compensated temporal filtering (`vuze/temporal.py`): each lens view is aligned to the previous frame with RAFT and blended recursively wherever the alignment holds (residual-gated, so there are no trails). This averages sensor noise and compression flicker over ~4 frames before depth and SR. The same flow carries the SR detail layer, which stops GAN shimmer on moving people and with a hand-held or walking camera, where "smooth only where nothing moves" never applied. Flow-warped temporal error (`tools/warp_error.py`) improved 8% on a walking clip.
+  - Model choice: Real-ESRGAN x2plus beats SwinIR-M x2 GAN here (similar detail; SwinIR smears faces and is 7× slower). Transformer models are run in overlapping patches.
 - **M5:** further editor features: keyframed direction over time, IPD, before/after comparison, batch rendering.

@@ -18,6 +18,14 @@ import torch.nn.functional as F
 from .rig import Rig, TILE_W, TILE_H
 
 DEV = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+if DEV.type == "cuda":
+    # Keep the caching allocator well below the card's size: other GPU apps (ComfyUI, the editor) share it,
+    # and on Windows going over spills silently into system memory, making renders crawl. With a cap,
+    # PyTorch frees cached blocks and reuses them instead of growing.
+    import os as _os
+    _frac = float(_os.environ.get("VUZE_VRAM_FRACTION", "0.7"))
+    if 0 < _frac < 1:
+        torch.cuda.set_per_process_memory_fraction(_frac)
 
 
 # ----------------------------------------------------------------------------------------------

@@ -14,6 +14,7 @@ from .gpu import DEV, View
 from .ods import OdsRenderer
 from .rig import Rig
 from .sr import TemporalEMA, get_upscaler, upscale_stream_detail
+from .temporal import MotionCompensatedFilter
 
 
 @dataclass
@@ -26,6 +27,7 @@ class HQOptions:
     sr_model: str | None = None      # e.g. "realesrgan-x2"
     sr_strength: float = 0.8
     sr_temporal: float = 0.6
+    temporal_denoise: float = 0.6    # motion-compensated recursive filtering of the lens views (0 = off)
     photometric_every: int = 15      # refit colour every N frames (EMA)
     flow_refine: bool = True         # optical-flow alignment of blended cameras after the depth warp
     occlusion: bool = False          # experimental: drop cameras whose view of a point is blocked by a nearer surface
@@ -45,6 +47,7 @@ class HQStitcher:
         self.motion_range = torch.full((opts.depth_width // 4, opts.depth_width // 2), 3000.0, device=DEV)
         self.up = get_upscaler(opts.sr_model) if opts.sr_model else None
         self.detail_ema = [TemporalEMA(alpha=opts.sr_temporal, down=8) for _ in range(2)] if opts.sr_temporal > 0 else None
+        self.mcf = MotionCompensatedFilter(alpha=opts.temporal_denoise, detail_alpha=max(opts.sr_temporal, 0.0))             if opts.temporal_denoise > 0 else None
         self.n = 0
         self.last_range = None
 
@@ -56,9 +59,25 @@ class HQStitcher:
             if e is not None:
                 e.prev = e.prev_guide = None
         self.ods.used = set()
+        if self.mcf is not None:
+            self.mcf.reset()
 
     @torch.no_grad()
     def __call__(self, streams: list[torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.mcf is not None:                        # temporal state: run exactly once per frame
+            try:
+                streams = self.mcf(streams)
+            except torch.OutOfMemoryError:
+                torch.cuda.empty_cache()
+                streams = self.mcf(streams)
+        try:
+            return self._frame(streams)
+        except torch.OutOfMemoryError:
+            # usually fragmentation of the capped cache: release it and try the frame once more
+            torch.cuda.empty_cache()
+            return self._frame(streams)
+
+    def _frame(self, streams: list[torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
         o = self.opts
         pds = depth.pair_disparities(self.pairs, streams, iters=o.raft_iters)
         if self.n % o.photometric_every == 0:
@@ -80,7 +99,9 @@ class HQStitcher:
             for i, s in enumerate(streams):
                 tiles = None if full else {self.rig.cams[c].tile for c in self.ods.used if self.rig.cams[c].stream == i}
                 d = upscale_stream_detail(self.up, s, tiles)
-                if self.detail_ema is not None:
+                if self.mcf is not None and o.sr_temporal > 0:
+                    d = self.mcf.detail(i, d)
+                elif self.detail_ema is not None:
                     d = self.detail_ema[i](d, s)
                 detail.append(d)
         if self.n % o.photometric_every == 0:
