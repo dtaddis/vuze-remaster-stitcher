@@ -75,7 +75,20 @@
       <button class="ghost small" id="snapPair" title="Aim at the nearest lens-pair axis (best stereo)">Snap to lens pair</button>
       <button class="ghost small" id="levelBtn" title="Reset pitch and roll">Level</button>
     </div>
-    <p class="hint">Stereo is best looking straight down a lens-pair axis (0°, ±90°, 180°); between pairs the basic stitch's stereo is weaker.</p>
+    <p class="hint">With the depth stitch any direction works; the basic stitch's stereo is only good straight down a lens-pair axis (0°, ±90°, 180°).</p>
+
+    <h2>Stitching</h2>
+    <div class="seg wide" id="stitchSeg">
+      <button data-v="hq" title="Per-frame depth from 8 stereo pairs, depth-correct stereo in every direction, optical-flow seam alignment">Depth + flow</button><button data-v="basic" title="Fixed-distance blend, real time">Basic (fast)</button>
+    </div>
+    <div id="hqOpts">
+      <label class="row"><span>Upscale</span><select id="srModel"><option value="">Off</option></select><i></i></label>
+      <label class="row"><span>Detail</span><input type="range" id="srStrength" min="0" max="1.5" step="0.05"><b id="srLbl"></b></label>
+      <label class="row"><span>IPD</span><input type="range" id="ipd" min="40" max="80" step="1"><b id="ipdLbl"></b></label>
+      <label class="check"><input type="checkbox" id="flowRefine"> Optical-flow seam alignment</label>
+    </div>
+    <div class="kv"><span>Est. speed</span><b id="speedLbl">–</b></div>
+    <div class="btns"><button class="ghost small" id="stillBtn" title="Render the frame at the playhead at full quality (S)">Full-quality still at playhead</button></div>
 
     <h2>Range</h2>
     <div class="kv"><span>In</span><b id="inLbl">start</b></div>
@@ -96,6 +109,19 @@
     <div id="jobs" class="jobs"><div class="empty">No jobs yet</div></div>
   </aside>
 </main>
+
+<dialog id="stillDlg">
+  <div class="still-bar">
+    <b id="stillTitle">Still</b>
+    <div class="seg" id="stillWhich"><button data-v="a" class="on">Current settings</button><button data-v="b">Basic stitch</button></div>
+    <div class="seg" id="stillEye"><button data-v="both" class="on">Both</button><button data-v="L">L</button><button data-v="R">R</button></div>
+    <span id="stillInfo" class="dim"></span>
+    <span class="grow"></span>
+    <span class="dim">click: fit / 100% · A/B: Tab</span>
+    <button class="ghost small" id="stillClose">Close</button>
+  </div>
+  <div class="still-view fit" id="stillView"><canvas id="stillCanvas"></canvas><div class="still-msg" id="stillMsg"></div></div>
+</dialog>
 
 <dialog id="folders">
   <form method="dialog">

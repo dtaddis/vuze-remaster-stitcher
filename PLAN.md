@@ -36,9 +36,9 @@ Our approach is **depth-based omnidirectional stereo (ODS) synthesis**:
 - There's only one resample (upscaled source → output) instead of two.
 - It's about 3× cheaper. Before stitching it's 8 × 1600×1088 ≈ 14 MP per frame; after, it would be 2 × 6.8K×3.4K ≈ 46 MP.
 
-**Keeping the stereo consistent.** If each eye is upscaled independently, especially with generative models or Topaz, the two eyes get different invented detail. That causes shimmer and binocular rivalry. The fix has three parts:
+**Keeping the stereo consistent.** If each eye is upscaled independently, especially with generative models, the two eyes get different invented detail. That causes shimmer and binocular rivalry. The fix has three parts:
 
-1. **Temporal (video) super-resolution** per view, so each view stays stable over time. Candidates are BasicVSR++/RealBasicVSR-class models, or Topaz Video, which is installed and works as a baseline.
+1. **Temporal (video) super-resolution** per view, so each view stays stable over time. Candidates are open BasicVSR++/RealBasicVSR-class models. No proprietary tools (e.g. Topaz): everything runs on open models.
 2. **Stereo detail harmonisation.**
    - Split each upscaled view into a *base* layer (what plain bicubic upscaling would give) and a *detail* layer (upscaled minus base).
    - Warp each eye's detail into the other eye using disparity.
@@ -57,7 +57,14 @@ decode (to float) → deblock/denoise + temporal 2× SR per view → stereo deta
 - **M0 (done):** decode, tile layout, calibration loader, fisheye model and a baseline per-eye stitch. 360 over-under and VR180 side-by-side from a single frame (`tools/stitch_frame.py`).
 - **M1 (done):** video pipeline. NVDEC decode → PyTorch `grid_sample` stitch → 10-bit HEVC/AV1 via NVENC, with audio and st3d/sv3d metadata. Runs at about 20 fps for 7680×3840.
 - **M1.5 (done, brought forward):** web editor (`uv run python -m editor`). Library scan, a 360 proxy, aiming the VR180 direction (yaw/pitch/roll) by click or drag, in/out trim, a stereo/anaglyph/headset preview and a render queue.
-- **M2:** colour, vignetting and WB from the CSV; horizon levelling from the IMU.
-- **M3:** depth estimation + ODS renderer (the "beat Mistika" step). A/B against the baseline and the existing `RenderedMistika` outputs.
-- **M4:** upscaling + stereo harmonisation. Compare Topaz with open models.
+- **M2 (colour done):** photometric matching fitted from the footage itself: shared lens vignetting plus per-camera RGB gains, solved from stereo correspondences and refreshed every 15 frames. Still to do: horizon levelling from the IMU.
+- **M3 (done):** depth + ODS stitcher (`vuze/hq.py`).
+  - Per frame: RAFT disparity on 8 virtual stereo pairs (4 real ~60 mm pairs plus 4 ~41 mm pairs across neighbouring lenses), a left-right consistency check, then fusion into a 360 range panorama.
+  - The range panorama is guided-filtered against a colour render so depth edges follow object edges, then smoothed over time where the scene is still.
+  - Rendering: true omni-directional stereo, so every output column has correct parallax for its own direction rather than only on the 4 lens axes. Camera blending favours the lens closest to each eye ray. Optical-flow alignment of the two contributing lenses removes residual seam ghosting in the ±60° latitude band.
+  - Result on HET_0001: correct disparity sign in every 22.5° sector, vertical disparity p90 down from 3.6 px to 1.35 px, and no ghosting of nearby people.
+- **M4 (done, open models):** Real-ESRGAN 2× (any spandrel-supported model dropped into `work/models/sr/`) runs on the 8 native views.
+  - It is applied as a *detail layer* (SR − bicubic), so colour and geometry come only from the original pixels.
+  - Both eyes take their detail from the lens nearest the *centre* ray through each 3D point, so invented texture is identical in L and R and sits at the correct depth (no stereo rivalry).
+  - The detail is temporally smoothed where the scene is static, to stop GAN shimmer.
 - **M5:** further editor features: keyframed direction over time, IPD, before/after comparison, batch rendering.

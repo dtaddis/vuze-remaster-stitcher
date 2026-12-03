@@ -8,7 +8,9 @@ dependencies = [
     "numpy>=2.5.5",
     "opencv-python>=5.1.0.95",
     "pyyaml>=6.0.4",
+    "spandrel>=0.4.2",
     "torch>=2.11.0",
+    "torchvision>=0.26.0",
     "uvicorn[standard]>=0.55.0",
 ]
 
@@ -19,3 +21,4 @@ explicit = true
 
 [tool.uv.sources]
 torch = { index = "pytorch-cu128" }
+torchvision = { index = "pytorch-cu128" }

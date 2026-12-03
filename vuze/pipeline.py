@@ -23,6 +23,7 @@ warnings.filterwarnings("ignore", message="The given buffer is not writable")
 
 CLIP_RE = re.compile(r"^[A-Z]{3}_\d{4}$", re.I)
 EYES = {"L": [1, 3, 5, 7], "R": [0, 2, 4, 6]}     # odd cameras are the left eye
+GPU_LOCK = threading.Lock()                         # held per frame, so editor stills can interleave with renders
 
 
 # ----------------------------------------------------------------------------------------------
@@ -110,6 +111,18 @@ class RenderSettings:
     audio_stream: int = 0
     gop: int | None = None
     metadata: bool = True
+    # stitching quality
+    stitch: str = "basic"        # "basic" (fast blend) | "hq" (depth-based ODS + flow seams)
+    ipd_mm: float = 64.0
+    flow_refine: bool = True
+    sr_model: str | None = None  # e.g. "realesrgan-x2" (hq only): upscale the native views before stitching
+    sr_strength: float = 0.8
+
+    def hq_options(self):
+        from .hq import HQOptions
+        return HQOptions(ipd_mm=self.ipd_mm, flow_refine=self.flow_refine,
+                         occlusion=os.environ.get("VUZE_OCCLUSION", "0") == "1",
+                         sr_model=self.sr_model or None, sr_strength=self.sr_strength)
 
     def out_size(self) -> tuple[int, int]:
         w = self.eye_width
@@ -127,6 +140,20 @@ def output_name(clip_name: str, s: RenderSettings) -> str:
     return f"{clip_name}_{tag}_{w}x{h}.mp4"
 
 
+def make_stitcher(rig, s: RenderSettings):
+    """Returns a callable streams -> (L, R) for the chosen stitch mode and output format."""
+    view = View(s.yaw, s.pitch, s.roll)
+    if s.mode == "180":
+        size, lon = (s.eye_width, s.eye_width), (-math.pi / 2, math.pi / 2)
+    else:
+        size, lon = (s.eye_width, s.eye_width // 2), None
+    if s.stitch == "hq":
+        from .hq import HQStitcher
+        return HQStitcher(rig, *size, view, lon, s.hq_options())
+    st = GpuStitcher(rig, *size, EYES, view, **({"lon_range": lon} if lon else {}))
+    return lambda streams: (st.render(streams, "L"), st.render(streams, "R"))
+
+
 def render(clip_video: str, calib: str, out_path: str | Path, s: RenderSettings,
            progress: Callable[[float, str], None] | None = None,
            cancel: threading.Event | None = None) -> dict:
@@ -141,12 +168,8 @@ def render(clip_video: str, calib: str, out_path: str | Path, s: RenderSettings,
     n_expected = max(1, int(round(dur * fps)))
 
     rig = load_rig(calib, LAYOUT)
-    view = View(s.yaw, s.pitch, s.roll)
     w, h = s.out_size()
-    if s.mode == "180":
-        st = GpuStitcher(rig, s.eye_width, s.eye_width, EYES, view, lon_range=(-math.pi / 2, math.pi / 2))
-    else:
-        st = GpuStitcher(rig, s.eye_width, s.eye_width // 2, EYES, view)
+    st = make_stitcher(rig, s)
 
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -155,7 +178,7 @@ def render(clip_video: str, calib: str, out_path: str | Path, s: RenderSettings,
     readers = [StreamReader(clip_video, i, fw, fh, start, dur) for i in range(2)]
     enc = Encoder(tmp, w, h, info["fps_num"], info["fps_den"], s.codec, s.bits, s.cq, s.preset,
                   audio_src=clip_video, audio_stream=s.audio_stream, audio_start=start, duration=dur, gop=s.gop)
-    n, t0 = 0, time.time()
+    n, t0, last = 0, time.time(), 0.0
     try:
         while True:
             if cancel is not None and cancel.is_set():
@@ -163,16 +186,19 @@ def render(clip_video: str, calib: str, out_path: str | Path, s: RenderSettings,
             bufs = [r.read() for r in readers]
             if any(b is None for b in bufs):
                 break
-            with torch.no_grad():
+            with torch.no_grad(), GPU_LOCK:
                 streams = [nv12_to_rgb(torch.frombuffer(b, dtype=torch.uint8).to(DEV, non_blocking=True), fw, fh)
                            for b in bufs]
-                L, R = st.render(streams, "L"), st.render(streams, "R")
+                L, R = st(streams)
                 frame = torch.cat([L, R], dim=2 if s.mode == "180" else 1)
                 enc.write(rgb_to_yuv420(frame, s.bits))
             n += 1
-            if progress and (n % 10 == 0 or n == 1):
-                el = time.time() - t0
-                progress(min(n / n_expected, 0.999), f"{n}/{n_expected} frames, {n / el:.1f} fps")
+            now = time.time()
+            if progress and (n == 1 or now - last > 1.0):
+                last, el = now, now - t0
+                rate = f"{n / el:.1f} fps" if n >= el else f"{el / n:.1f} s/frame"
+                eta = (n_expected - n) * el / n
+                progress(min(n / n_expected, 0.999), f"{n}/{n_expected} frames, {rate}, {eta / 60:.0f} min left")
         enc.close()
     except BaseException:
         enc.abort()
@@ -192,6 +218,28 @@ def render(clip_video: str, calib: str, out_path: str | Path, s: RenderSettings,
     if progress:
         progress(1.0, f"done: {n} frames in {el:.0f}s ({n / max(el, 1e-6):.1f} fps)")
     return {"frames": n, "seconds": el, "path": str(out_path), "settings": asdict(s)}
+
+
+@torch.no_grad()
+def still(clip_video: str, calib: str, t: float, s: RenderSettings) -> tuple[torch.Tensor, torch.Tensor]:
+    """Stitch the single frame at time t with settings s; returns (L, R) (3,H,W) float on the GPU."""
+    from .video import StreamReader
+    info = video_info(clip_video)
+    fw, fh = info["width"], info["height"]
+    t = min(max(0.0, t), max(0.0, info["duration"] - 2 / info["fps"]))
+    readers = [StreamReader(clip_video, i, fw, fh, t, 1.5 / info["fps"]) for i in range(2)]
+    try:
+        bufs = [r.read() for r in readers]
+    finally:
+        for r in readers:
+            r.close()
+    if any(b is None for b in bufs):
+        raise ValueError(f"could not decode a frame at {t:.2f}s")
+    with GPU_LOCK:
+        streams = [nv12_to_rgb(torch.frombuffer(b, dtype=torch.uint8).to(DEV), fw, fh) for b in bufs]
+        L, R = make_stitcher(load_rig(calib, LAYOUT), s)(streams)
+        torch.cuda.synchronize()
+    return L, R
 
 
 def proxy_settings() -> RenderSettings:

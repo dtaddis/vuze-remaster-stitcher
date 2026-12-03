@@ -1,0 +1,266 @@
+"""Depth for the Vuze ring: 8 virtual stereo pairs (4 real lens pairs + 4 between neighbouring pairs),
+epipolar rectification of fisheye views, learned disparity (RAFT), triangulation and fusion into a
+360 range panorama measured from the rig centre.
+
+Rectified pair frame: x = baseline (left cam -> right cam), z = pair facing, y = z cross x (down).
+Rectified image: rows = psi (rotation about the baseline, i.e. the epipolar plane), cols = beta
+(angle out of the plane perpendicular to the baseline). Both cameras share rows, so disparity is
+purely horizontal: beta_left - beta_right >= 0.
+"""
+from __future__ import annotations
+
+import math
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from .gpu import DEV, project_dirs, to_grid
+from .rig import Rig
+
+MODELS = Path(__file__).resolve().parents[1] / "work" / "models"
+
+
+@dataclass
+class VirtualPair:
+    left: int
+    right: int
+    R: torch.Tensor          # world -> pair frame (3x3)
+    CL: torch.Tensor         # left centre (world, mm)
+    baseline: float          # mm
+    facing_deg: float
+    beta_max: float          # half-width (rad) of the rectified image
+    psi_max: float
+    grid_L: torch.Tensor     # (1,H,W,2) grid into the stream frame of the left cam
+    grid_R: torch.Tensor
+    valid: torch.Tensor      # (H,W) both cams see this rectified pixel
+    stream_L: int
+    stream_R: int
+    beta: torch.Tensor       # (W,)
+    psi: torch.Tensor        # (H,)
+
+
+def ring_pairs(rig: Rig) -> list[tuple[int, int]]:
+    """Consecutive cameras around the ring, ordered left->right as seen from outside."""
+    az = {c.idx: math.atan2(c.C[0], c.C[2]) for c in rig.cams}
+    order = sorted(az, key=az.get)
+    return [(order[i], order[(i + 1) % len(order)]) for i in range(len(order))]
+
+
+def build_pairs(rig: Rig, px_per_deg: float = 6.0) -> list[VirtualPair]:
+    pairs = []
+    for a, b in ring_pairs(rig):
+        ca, cb = rig.cams[a], rig.cams[b]
+        CA, CB = np.asarray(ca.C, float), np.asarray(cb.C, float)
+        x = CB - CA
+        base = float(np.linalg.norm(x)); x /= base
+        f = rig.axis_world(ca) + rig.axis_world(cb)
+        f -= f.dot(x) * x; f /= np.linalg.norm(f)
+        y = np.cross(f, x)
+        R = np.stack([x, y, f])
+        # usable half-width depends on how far apart the two lens axes are
+        sep = math.acos(np.clip(rig.axis_world(ca).dot(rig.axis_world(cb)), -1, 1))
+        beta_max = math.radians(84) - sep / 2
+        psi_max = math.radians(90)
+        W = int(round(math.degrees(2 * beta_max) * px_per_deg / 8)) * 8
+        H = int(round(math.degrees(2 * psi_max) * px_per_deg / 8)) * 8
+        beta = torch.linspace(-beta_max, beta_max, W, device=DEV, dtype=torch.float64)
+        psi = torch.linspace(-psi_max, psi_max, H, device=DEV, dtype=torch.float64)
+        P, B = torch.meshgrid(psi, beta, indexing="ij")
+        d = torch.stack([torch.sin(B), torch.cos(B) * torch.sin(P), torch.cos(B) * torch.cos(P)], -1)
+        dw = d @ torch.as_tensor(R, device=DEV)           # pair -> world (R is orthonormal)
+        gxa, gya, _, va = project_dirs(rig, ca, dw)
+        gxb, gyb, _, vb = project_dirs(rig, cb, dw)
+        pairs.append(VirtualPair(
+            left=a, right=b, R=torch.as_tensor(R, device=DEV, dtype=torch.float32),
+            CL=torch.as_tensor(CA, device=DEV, dtype=torch.float32), baseline=base,
+            facing_deg=math.degrees(math.atan2(f[0], f[2])), beta_max=beta_max, psi_max=psi_max,
+            grid_L=to_grid(gxa, gya)[None], grid_R=to_grid(gxb, gyb)[None], valid=(va * vb) > 0,
+            stream_L=ca.stream, stream_R=cb.stream, beta=beta.float(), psi=psi.float()))
+    return pairs
+
+
+# ----------------------------------------------------------------------------------------------
+# disparity
+# ----------------------------------------------------------------------------------------------
+_RAFT = None
+
+
+def raft():
+    global _RAFT
+    if _RAFT is None:
+        os.environ.setdefault("TORCH_HOME", str(MODELS / "torch"))
+        from torchvision.models.optical_flow import Raft_Large_Weights, raft_large
+        _RAFT = raft_large(weights=Raft_Large_Weights.C_T_SKHT_V2).to(DEV).eval()
+    return _RAFT
+
+
+@torch.no_grad()
+def flow(a: torch.Tensor, b: torch.Tensor, iters: int = 16) -> torch.Tensor:
+    """a, b: (N,3,H,W) in 0..1 -> optical flow a->b (N,2,H,W) in pixels."""
+    with torch.autocast("cuda", dtype=torch.float16):
+        out = raft()(a * 2 - 1, b * 2 - 1, num_flow_updates=iters)[-1]
+    return out.float()
+
+
+@dataclass
+class PairDepth:
+    pair: VirtualPair
+    imgL: torch.Tensor       # (3,H,W) rectified left image
+    disp: torch.Tensor       # (H,W) disparity in pixels (left - right), >= 0
+    conf: torch.Tensor       # (H,W) 0..1
+    vflow: torch.Tensor      # (H,W) residual vertical flow (calibration check)
+
+
+@torch.no_grad()
+def rectify(pair: VirtualPair, streams: list[torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
+    L = F.grid_sample(streams[pair.stream_L][None], pair.grid_L, mode="bicubic", padding_mode="border", align_corners=False)[0]
+    R = F.grid_sample(streams[pair.stream_R][None], pair.grid_R, mode="bicubic", padding_mode="border", align_corners=False)[0]
+    return L.clamp(0, 1), R.clamp(0, 1)
+
+
+@torch.no_grad()
+def pair_disparities(pairs: list[VirtualPair], streams: list[torch.Tensor], iters: int = 16) -> list[PairDepth]:
+    out = []
+    for p in pairs:
+        L, R = rectify(p, streams)
+        fl = flow(torch.stack([L, R]), torch.stack([R, L]), iters)   # L->R and R->L in one batch
+        f_lr, f_rl = fl[0], fl[1]
+        disp = (-f_lr[0]).clamp(min=0)
+        # left-right consistency: follow L->R then look up R->L there; should come back
+        H, W = disp.shape
+        xs = torch.arange(W, device=DEV).float()[None].expand(H, W)
+        ys = torch.arange(H, device=DEV).float()[:, None].expand(H, W)
+        gx = (xs + f_lr[0] + 0.5) / W * 2 - 1
+        gy = (ys + f_lr[1] + 0.5) / H * 2 - 1
+        back = F.grid_sample(f_rl[None], torch.stack([gx, gy], -1)[None], align_corners=False)[0]
+        err = torch.sqrt((f_lr[0] + back[0]) ** 2 + (f_lr[1] + back[1]) ** 2)
+        conf = torch.exp(-(err / 1.5) ** 2) * p.valid
+        conf = conf * (f_lr[0] < 0.5).float()          # negative disparity = behind the cameras: reject
+        out.append(PairDepth(p, L, disp, conf, f_lr[1]))
+    return out
+
+
+# ----------------------------------------------------------------------------------------------
+# triangulation + 360 fusion
+# ----------------------------------------------------------------------------------------------
+def triangulate(pd: PairDepth, min_disp_px: float = 0.25) -> tuple[torch.Tensor, torch.Tensor]:
+    """-> world points (H,W,3) in mm, and the weight (H,W)."""
+    p = pd.pair
+    H, W = pd.disp.shape
+    dbeta = (2 * p.beta_max) / (W - 1)
+    bL = p.beta[None].expand(H, W)
+    bR = bL - pd.disp.clamp(min=min_disp_px) * dbeta
+    tl, tr = torch.tan(bL), torch.tan(bR)
+    w = p.baseline / (tl - tr).clamp(min=1e-6)          # distance from the baseline line
+    u = w * tl                                          # along baseline, from left cam
+    psi = p.psi[:, None].expand(H, W)
+    pts = torch.stack([u, w * torch.sin(psi), w * torch.cos(psi)], -1)   # pair frame, origin at left cam
+    world = pts @ p.R + p.CL
+    return world, pd.conf
+
+
+@torch.no_grad()
+def fuse_range_pano(pds: list[PairDepth], width: int = 1024, far_mm: float = 50_000.0,
+                    blend_deg: float = 30.0) -> tuple[torch.Tensor, torch.Tensor]:
+    """Splat every pair's points into a range panorama (from the rig centre). Returns range (H,W) mm and weight."""
+    height = width // 2
+    acc = torch.zeros(height * width, device=DEV)
+    wsum = torch.zeros(height * width, device=DEV)
+    samples = []
+    for pd in pds:
+        pts, conf = triangulate(pd)
+        r = pts.norm(dim=-1).clamp(max=far_mm)
+        d = pts / r[..., None].clamp(min=1e-6)
+        lon = torch.atan2(d[..., 0], d[..., 2])
+        lat = torch.asin((-d[..., 1]).clamp(-1, 1))
+        # weight by how centred this direction is on the pair's facing (each pair owns +-22.5 deg)
+        dl = torch.remainder(lon - math.radians(pd.pair.facing_deg) + math.pi, 2 * math.pi) - math.pi
+        wdir = torch.clamp(1 - dl.abs() / math.radians(22.5 + blend_deg / 2), min=0) ** 2
+        w = (conf * wdir).flatten()
+        ix = ((lon + math.pi) / (2 * math.pi) * width).long().clamp(0, width - 1)
+        iy = ((math.pi / 2 - lat) / math.pi * height).long().clamp(0, height - 1)
+        idx = (iy * width + ix).flatten()
+        inv = (1000.0 / r).flatten()                    # blend in inverse depth (1/m)
+        keep = w > 1e-3
+        samples.append((idx[keep], inv[keep], w[keep]))
+    # z-buffer: the panorama is seen from the rig centre, so in each direction the *nearest* reliable
+    # surface wins. Pairs off to the side can see background behind a near object (a hand, an arm);
+    # averaging them in would put the object at a mid depth and make it ghost.
+    near = torch.zeros(height * width, device=DEV)
+    for idx, inv, w in samples:
+        near.scatter_reduce_(0, idx[w > 0.3], inv[w > 0.3], reduce="amax")
+    near = near.view(1, 1, height, width)
+    near = F.max_pool2d(-F.max_pool2d(near, 3, 1, 1), 3, 1, 1).neg()     # closing: tolerate splat gaps
+    near = torch.minimum(near, F.max_pool2d(-F.max_pool2d(-near, 3, 1, 1), 3, 1, 1))  # opening: drop lone speckles
+    near = near.flatten()
+    for idx, inv, w in samples:
+        ratio = inv / near[idx].clamp(min=1e-6)
+        # well behind the nearest surface (< ~half its inverse depth): background seen past a near object.
+        # Small disagreements between pairs about the *same* surface are averaged, not gated, so the
+        # hand-over from one pair to the next stays smooth.
+        w = w * ((ratio - 0.4) / 0.25).clamp(0, 1)
+        acc.index_add_(0, idx, inv * w)
+        wsum.index_add_(0, idx, w)
+    acc = acc.view(1, 1, height, width); wsum = wsum.view(1, 1, height, width)
+    inv = fill_holes(acc, wsum)
+    rng = 1000.0 / inv.clamp(min=1000.0 / far_mm)
+    return rng[0, 0], wsum[0, 0]
+
+
+def fill_holes(acc: torch.Tensor, wsum: torch.Tensor, levels: int = 7) -> torch.Tensor:
+    """Push-pull hole filling of a weighted splat."""
+    pyr = [(acc, wsum)]
+    a, w = acc, wsum
+    for _ in range(levels):
+        a = F.avg_pool2d(a, 2, ceil_mode=True)
+        w = F.avg_pool2d(w, 2, ceil_mode=True)
+        pyr.append((a, w))
+    val = pyr[-1][0] / pyr[-1][1].clamp(min=1e-8)
+    for a, w in reversed(pyr[:-1]):
+        up = F.interpolate(val, size=a.shape[-2:], mode="bilinear", align_corners=False)
+        own = a / w.clamp(min=1e-8)
+        k = (w / (w + 1e-3)).clamp(0, 1)
+        val = own * k + up * (1 - k)
+    return val
+
+
+# ----------------------------------------------------------------------------------------------
+# edge-aware refinement
+# ----------------------------------------------------------------------------------------------
+def _box(x: torch.Tensor, r: int) -> torch.Tensor:
+    """Mean over a (2r+1)^2 window, wrapping horizontally (equirect), clamping vertically."""
+    x = F.pad(x, (r, r, 0, 0), mode="circular")
+    x = F.pad(x, (0, 0, r, r), mode="replicate")
+    return F.avg_pool2d(x, 2 * r + 1, stride=1)
+
+
+def guided_filter(guide: torch.Tensor, src: torch.Tensor, r: int = 6, eps: float = 1e-3) -> torch.Tensor:
+    """Colour guided filter (He et al.). guide (1,3,H,W) 0..1, src (1,1,H,W)."""
+    mI = _box(guide, r)
+    mp = _box(src, r)
+    cov_Ip = _box(guide * src, r) - mI * mp
+    # 3x3 covariance of the guide per pixel
+    var = torch.empty(guide.shape[0], 3, 3, *guide.shape[-2:], device=guide.device)
+    for i in range(3):
+        for j in range(i, 3):
+            v = _box(guide[:, i:i + 1] * guide[:, j:j + 1], r)[:, 0] - mI[:, i] * mI[:, j]
+            var[:, i, j] = v; var[:, j, i] = v
+    var = var + eps * torch.eye(3, device=guide.device)[None, :, :, None, None]
+    var = var.permute(0, 3, 4, 1, 2)                      # (N,H,W,3,3)
+    a = torch.linalg.solve(var, cov_Ip.permute(0, 2, 3, 1)[..., None])[..., 0].permute(0, 3, 1, 2)
+    b = mp - (a * mI).sum(1, keepdim=True)
+    return (_box(a, r) * guide).sum(1, keepdim=True) + _box(b, r)
+
+
+@torch.no_grad()
+def refine_range(range_pano: torch.Tensor, guide_rgb: torch.Tensor, r: int = 6, eps: float = 2e-3) -> torch.Tensor:
+    """Snap depth edges to colour edges. range (H,W) mm, guide (3,H,W) centre-view colour at the same size."""
+    inv = (1000.0 / range_pano.clamp(min=50.0))[None, None]
+    scale = inv.amax().clamp(min=1e-3)
+    out = guided_filter(guide_rgb[None], inv / scale, r, eps) * scale
+    out = torch.minimum(torch.maximum(out, F.max_pool2d(-inv, 2 * r + 1, 1, r).neg()), F.max_pool2d(inv, 2 * r + 1, 1, r))
+    return 1000.0 / out[0, 0].clamp(min=1e-3)

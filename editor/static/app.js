@@ -101,11 +101,34 @@ function syncInspector() {
   $("#frameLbl").textContent = `${fw} × ${fh}`;
   $("#cq").value = st.cq; $("#cqLbl").textContent = `CQ ${st.cq}`;
   $("#codec").value = st.codec === "av1" ? "av1" : "hevc";
+  document.querySelectorAll("#stitchSeg button").forEach(b => b.classList.toggle("on", b.dataset.v === st.stitch));
+  $("#hqOpts").classList.toggle("off", st.stitch !== "hq");
+  $("#srModel").value = st.sr_model || "";
+  $("#srStrength").value = st.sr_strength; $("#srLbl").textContent = `${Math.round(st.sr_strength * 100)}%`;
+  $("#srStrength").disabled = !st.sr_model;
+  $("#ipd").value = st.ipd_mm; $("#ipdLbl").textContent = `${st.ipd_mm} mm`;
+  $("#flowRefine").checked = !!st.flow_refine;
   const dur = S.info ? S.info.duration : null, a = st.start || 0, b = st.end ?? dur;
+  const est = estimateSpeed(st), nfr = b != null ? (b - a) * S.fps : null;
+  $("#speedLbl").textContent = est.fps >= 1 ? `${est.fps.toFixed(0)} fps` :
+    `${(1 / est.fps).toFixed(1)} s/frame` + (nfr ? ` · ~${fmtDuration(nfr / est.fps)} for this range` : "");
   $("#inLbl").textContent = a > 0 ? fmtTime(a) : "start";
   $("#outLbl").textContent = st.end != null ? fmtTime(st.end) : "end";
   $("#lenLbl").textContent = b != null ? fmtTime(b - a) : "–";
   updateTrack();
+}
+
+// rough throughput model (RTX 4090), from measured renders; px = output pixels per frame (both eyes)
+function estimateSpeed(st) {
+  const px = (st.mode === "180" ? 2 * st.eye_width * st.eye_width : st.eye_width * st.eye_width) / 29.5e6;
+  if (st.stitch !== "hq") return { fps: Math.min(37, 18 / Math.max(px, 0.05)) };
+  const spf = 0.8 + 0.5 * px + (st.flow_refine ? 0.9 * px : 0) + (st.sr_model ? 3.5 + 0.4 * px : 0);
+  return { fps: 1 / spf };
+}
+function fmtDuration(s) {
+  if (s < 90) return `${Math.round(s)} s`;
+  if (s < 5400) return `${Math.round(s / 60)} min`;
+  return `${(s / 3600).toFixed(1)} h`;
 }
 
 function bindAngle(k, min, max) {
@@ -126,6 +149,91 @@ $("#cq").addEventListener("input", e => setSetting({ cq: parseInt(e.target.value
 $("#codec").addEventListener("change", e => setSetting({ codec: e.target.value, bits: 10 }));
 $("#snapPair").addEventListener("click", () => S.settings && setSetting({ yaw: wrap180(Math.round(S.settings.yaw / 90) * 90) }));
 $("#levelBtn").addEventListener("click", () => setSetting({ pitch: 0, roll: 0 }));
+$("#stitchSeg").addEventListener("click", e => { const v = e.target.dataset.v; if (v && S.settings) setSetting({ stitch: v }); });
+$("#srModel").addEventListener("change", e => setSetting({ sr_model: e.target.value || null }));
+$("#srStrength").addEventListener("input", e => setSetting({ sr_strength: parseFloat(e.target.value) }));
+$("#ipd").addEventListener("input", e => setSetting({ ipd_mm: parseFloat(e.target.value) }));
+$("#flowRefine").addEventListener("change", e => setSetting({ flow_refine: e.target.checked }));
+
+// ------------------------------------------------------------------------------------------
+// full-quality still at the playhead: A = current settings, B = basic stitch
+// ------------------------------------------------------------------------------------------
+const still = { t: 0, which: "a", eye: "both", imgs: {}, busy: {}, info: {} };
+async function loadModels() {
+  try {
+    const ms = await api("GET", "/api/models");
+    $("#srModel").innerHTML = `<option value="">Off</option>` + ms.map(m => `<option value="${m.id}">${m.label}</option>`).join("");
+  } catch (e) { console.error(e); }
+  syncInspector();
+}
+async function fetchStill(which) {
+  if (still.imgs[which] || still.busy[which]) return;
+  still.busy[which] = true; drawStill();
+  const t = still.t, body = { ...S.settings, t };
+  if (which === "b") body.stitch = "basic";
+  try {
+    const r = await api("POST", `/api/clips/${S.clip.id}/still`, body);
+    const img = new Image();
+    img.src = r.url;
+    await img.decode();
+    if (still.t !== t) return;
+    still.imgs[which] = img; still.info[which] = r;
+  } catch (e) { still.info[which] = { error: e.message }; }
+  finally { if (still.t === t) still.busy[which] = false; }
+  drawStill();
+}
+function drawStill() {
+  const img = still.imgs[still.which], info = still.info[still.which], cv = $("#stillCanvas");
+  $("#stillMsg").textContent = still.busy[still.which] ? "Rendering full-quality frame… (the first one also loads the models)"
+    : info && info.error ? `Failed: ${info.error}` : "";
+  if (!img) { cv.width = cv.height = 0; $("#stillInfo").textContent = ""; return; }
+  const is180 = info.mode === "180", W = img.naturalWidth, H = img.naturalHeight;
+  let sx = 0, sy = 0, sw = W, sh = H;
+  if (still.eye !== "both") {
+    const i = still.eye === "L" ? 0 : 1;
+    if (is180) { sw = W / 2; sx = i * sw; } else { sh = H / 2; sy = i * sh; }
+  }
+  cv.width = sw; cv.height = sh;
+  cv.getContext("2d").drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
+  $("#stillInfo").textContent = `${info.width}×${info.height} · ${info.stitch} · ${info.seconds.toFixed(1)} s`;
+}
+function openStill() {
+  if (!S.clip || !S.settings) return;
+  video.pause();
+  Object.assign(still, { t: video.currentTime, imgs: {}, busy: {}, info: {}, which: "a" });
+  $("#stillWhich").querySelectorAll("button").forEach(b => b.classList.toggle("on", b.dataset.v === "a"));
+  $("#stillTitle").textContent = `${S.clip.name} @ ${fmtTime(still.t)}`;
+  $("#stillView").classList.add("fit");
+  $("#stillDlg").showModal();
+  fetchStill("a");
+}
+$("#stillBtn").addEventListener("click", openStill);
+$("#stillClose").addEventListener("click", () => $("#stillDlg").close());
+$("#stillWhich").addEventListener("click", e => {
+  const v = e.target.dataset.v; if (!v) return;
+  $("#stillWhich").querySelectorAll("button").forEach(b => b.classList.toggle("on", b === e.target));
+  still.which = v; fetchStill(v); drawStill();
+});
+$("#stillEye").addEventListener("click", e => {
+  const v = e.target.dataset.v; if (!v) return;
+  $("#stillEye").querySelectorAll("button").forEach(b => b.classList.toggle("on", b === e.target));
+  still.eye = v; drawStill();
+});
+$("#stillView").addEventListener("click", e => {
+  const v = $("#stillView"), cv = $("#stillCanvas");
+  if (!cv.width) return;
+  if (v.classList.contains("fit")) {
+    const r = cv.getBoundingClientRect(), fx = (e.clientX - r.left) / r.width, fy = (e.clientY - r.top) / r.height;
+    v.classList.remove("fit");
+    v.scrollLeft = fx * cv.width - v.clientWidth / 2; v.scrollTop = fy * cv.height - v.clientHeight / 2;
+  } else v.classList.add("fit");
+});
+$("#stillDlg").addEventListener("keydown", e => {
+  if (e.key === "Tab") {
+    e.preventDefault();
+    $("#stillWhich").querySelector(`[data-v="${still.which === "a" ? "b" : "a"}"]`).click();
+  }
+});
 
 function segment(sel, cb) {
   $(sel).addEventListener("click", e => {
@@ -238,13 +346,14 @@ $("#clearIO").addEventListener("click", () => setInOut(0, null));
 $("#mute").addEventListener("click", () => { video.muted = !video.muted; $("#mute").textContent = video.muted ? "🔇" : "🔊"; });
 
 document.addEventListener("keydown", e => {
-  if (e.target.closest("input, textarea, select") || !S.settings) return;
+  if (e.target.closest("input, textarea, select") || !S.settings || $("#stillDlg").open) return;
   const step = e.shiftKey ? 1 : 1 / S.fps;
   if (e.code === "Space") { e.preventDefault(); togglePlay(); }
   else if (e.key === "ArrowRight") { video.pause(); video.currentTime = Math.min(dur(), video.currentTime + step); }
   else if (e.key === "ArrowLeft") { video.pause(); video.currentTime = Math.max(0, video.currentTime - step); }
   else if (e.key === "i" || e.key === "I") $("#setIn").click();
   else if (e.key === "o" || e.key === "O") $("#setOut").click();
+  else if (e.key === "s" || e.key === "S") openStill();
   else if (e.key === "[") video.currentTime = S.settings.start || 0;
   else if (e.key === "]") video.currentTime = S.settings.end ?? dur();
 });
@@ -370,6 +479,7 @@ $("#folders").addEventListener("close", async () => {
 
 // ------------------------------------------------------------------------------------------
 (async function init() {
+  loadModels();
   await loadClips();
   pollJobs();
   const id = location.hash.slice(1);

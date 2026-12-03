@@ -111,6 +111,43 @@ def _download(t: torch.Tensor) -> np.ndarray:
 
 
 # ----------------------------------------------------------------------------------------------
+# projection
+# ----------------------------------------------------------------------------------------------
+def project_dirs(rig: Rig, cam, dirs: torch.Tensor, margin: float = 0.98, with_edge: bool = False):
+    """World directions (...,3) as seen from the camera centre -> stream-frame pixel coords, theta, validity (float).
+    with_edge: also return the distance (px) to the nearest edge of the usable image (sensor edge or lens circle)."""
+    Rw2c = torch.as_tensor(rig.cam_rot_w2c(cam), device=dirs.device, dtype=dirs.dtype)
+    d = dirs @ Rw2c.T
+    x, y, z = d[..., 0], d[..., 1], d[..., 2]
+    rho = torch.sqrt(x * x + y * y)
+    theta = torch.atan2(rho, z)
+    r = torch.zeros_like(theta)
+    tp = theta.clone()
+    for c in cam.poly:
+        if c != 0.0:
+            r = r + c * tp
+        tp = tp * theta
+    r = r * cam.f
+    s = torch.where(rho > 1e-12, r / rho.clamp(min=1e-12), torch.zeros_like(rho))
+    u = cam.c[0] + s * x
+    v = cam.c[1] + s * y
+    valid = (r < cam.circle_r * margin) & (u >= 0) & (u <= TILE_H - 1) & (v >= 0) & (v <= TILE_W - 1)
+    tx, ty = rig.upright_to_tile(u, v)
+    res = (tx + cam.tile[1] * TILE_W, ty + cam.tile[0] * TILE_H, theta, valid.to(theta.dtype))
+    if with_edge:
+        edge = torch.minimum(torch.minimum(u, TILE_H - 1 - u), torch.minimum(v, TILE_W - 1 - v))
+        edge = torch.minimum(edge, cam.circle_r * margin - r)
+        res = res + (edge,)
+    return res
+
+
+def to_grid(gx: torch.Tensor, gy: torch.Tensor) -> torch.Tensor:
+    """Stream-frame pixel coords -> grid_sample normalised coords (align_corners=False)."""
+    fw, fh = 2 * TILE_W, 2 * TILE_H
+    return torch.stack([(gx + 0.5) / fw * 2 - 1, (gy + 0.5) / fh * 2 - 1], -1).float()
+
+
+# ----------------------------------------------------------------------------------------------
 # stitching
 # ----------------------------------------------------------------------------------------------
 class GpuStitcher:
@@ -131,9 +168,7 @@ class GpuStitcher:
                 gx, gy, theta, valid = self._project(cam, dirs)
                 w = ((self.THETA_MAX - theta) / math.radians(feather_deg)).clamp(min=0) * valid
                 weights.append(w ** power)
-                # normalise to grid_sample coordinates over the full stream frame (2 tiles x 2 tiles)
-                fw, fh = 2 * TILE_W, 2 * TILE_H
-                grids.append(torch.stack([(gx + 0.5) / fw * 2 - 1, (gy + 0.5) / fh * 2 - 1], -1))
+                grids.append(to_grid(gx, gy))
             W = torch.stack(weights)
             W = W / W.sum(0, keepdim=True).clamp(min=1e-12)
             entries = []
@@ -144,24 +179,7 @@ class GpuStitcher:
             self.plan[eye] = entries
 
     def _project(self, cam, dirs):
-        Rw2c = torch.as_tensor(self.rig.cam_rot_w2c(cam), device=DEV)
-        d = dirs @ Rw2c.T
-        x, y, z = d[..., 0], d[..., 1], d[..., 2]
-        rho = torch.sqrt(x * x + y * y)
-        theta = torch.atan2(rho, z)
-        r = torch.zeros_like(theta)
-        tp = theta.clone()
-        for c in cam.poly:
-            if c != 0.0:
-                r = r + c * tp
-            tp = tp * theta
-        r = r * cam.f
-        s = torch.where(rho > 1e-12, r / rho.clamp(min=1e-12), torch.zeros_like(rho))
-        u = cam.c[0] + s * x
-        v = cam.c[1] + s * y
-        valid = (r < cam.circle_r * 0.98) & (u >= 0) & (u <= TILE_H - 1) & (v >= 0) & (v <= TILE_W - 1)
-        tx, ty = self.rig.upright_to_tile(u, v)
-        return tx + cam.tile[1] * TILE_W, ty + cam.tile[0] * TILE_H, theta, valid.to(theta.dtype)
+        return project_dirs(self.rig, cam, dirs)
 
     @torch.no_grad()
     def render(self, streams: list[torch.Tensor], eye: str) -> torch.Tensor:

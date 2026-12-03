@@ -19,6 +19,12 @@ The editor opens at http://127.0.0.1:8180.
   - **Space** plays and pauses.
   - **← / →** step one frame; hold Shift to step 1 s.
   - **[ ]** jump to the in / out point.
+- **Stitching**:
+  - **Depth + flow** (default) estimates depth every frame and renders true omni-directional stereo, so the VR180 window can point anywhere. It also aligns lens seams with optical flow.
+  - **Upscale** runs a 2× super-resolution model on the 8 lens views before stitching. **Detail** sets how much of the invented detail is kept.
+  - **IPD** sets the stereo strength.
+  - **Basic (fast)** is the old real-time blend.
+  - **Full-quality still at playhead** (**S**) renders the current frame with these settings. **Tab** flips between it and the basic stitch for A/B comparison; click to toggle between fit and 100%.
 - **Render**: queues a full-quality render of the in–out range on the GPU. Output files go to `output/<shoot>/` and are named for VR players, e.g. `HET_0001_180_LR_5760x2880.mp4`. They also carry standard spherical/stereo metadata (st3d/sv3d) for YouTube and players that read it.
 
 Settings are saved per clip in `work/editor/projects/`.
@@ -27,4 +33,7 @@ Settings are saved per clip in `work/editor/projects/`.
 
 ```powershell
 uv run python tools/render.py "H:\...\HET_0001\HET_0001.MP4" --mode 180 --eye-width 2880 --yaw 90 --start 10 --end 20
+uv run python tools/render.py "H:\...\HET_0001\HET_0001.MP4" --mode 180 --eye-width 3840 --yaw 127 --hq --sr realesrgan-x2
 ```
+
+`--hq` selects the depth + flow stitch (`--no-flow`, `--ipd 64`). `--sr` names a model from `work/models/sr/` (`realesrgan-x2`, or the file name of any spandrel-compatible model), and `--sr-strength` scales its detail.

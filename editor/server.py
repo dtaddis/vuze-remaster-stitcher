@@ -20,15 +20,17 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from vuze.ffmpeg import video_info
-from vuze.pipeline import Cancelled, Clip, RenderSettings, find_clips, output_name, proxy_settings, render
+from vuze.pipeline import Cancelled, Clip, RenderSettings, find_clips, output_name, proxy_settings, render, still
+from vuze.sr import available_models
 
 ROOT = Path(__file__).resolve().parents[1]
 WORK = ROOT / "work" / "editor"
 PROXIES = WORK / "proxies"
 PROJECTS = WORK / "projects"
+STILLS = WORK / "stills"
 STATE_FILE = WORK / "state.json"
 LIBRARY_CACHE = WORK / "library.json"
-for d in (PROXIES, PROJECTS):
+for d in (PROXIES, PROJECTS, STILLS):
     d.mkdir(parents=True, exist_ok=True)
 
 DEFAULT_STATE = {"roots": [r"H:\Photos1"], "output_dir": str(ROOT / "output")}
@@ -105,6 +107,7 @@ def thumb_path(c: Clip) -> Path | None:
 def default_settings() -> dict:
     s = asdict(RenderSettings())
     s["eye_width"] = 2880
+    s["stitch"] = "hq"
     return s
 
 
@@ -258,6 +261,47 @@ def make_render(cid: str, body: dict = Body(...)):
     if s.start > 0 or s.end is not None:
         name = name.replace(".mp4", f"_{s.start:.1f}-{(s.end if s.end is not None else 0):.1f}s.mp4")
     return jobs.submit("render", c, s, out_dir / c.shoot / name)
+
+
+@app.get("/api/models")
+def list_models():
+    return available_models()
+
+
+@app.post("/api/clips/{cid}/still")
+def make_still(cid: str, body: dict = Body(...)):
+    """Full-quality single frame at body["t"] with the clip's settings (overridable), as SBS/OU JPEG."""
+    import cv2
+    import torch
+    c = lib.get(cid)
+    if c.calib is None:
+        raise HTTPException(400, "no calibration file for this clip")
+    s = RenderSettings(**{k: v for k, v in clip_settings(cid).items() if k in SETTING_KEYS})
+    for k, v in body.items():
+        if k in SETTING_KEYS:
+            setattr(s, k, v)
+    t = float(body.get("t", 0.0))
+    t0 = time.time()
+    L, R = still(c.video, c.calib, t, s)
+    secs = time.time() - t0
+    frame = torch.cat([L, R], dim=2 if s.mode == "180" else 1)
+    img = (frame.clamp(0, 1).permute(1, 2, 0) * 255 + 0.5).byte().cpu().numpy()[..., ::-1]
+    tag = f"{s.stitch}{'_' + Path(s.sr_model).stem if (s.sr_model and s.stitch == 'hq') else ''}"
+    name = f"{cid}_{t:.3f}_{s.mode}_{s.yaw:.1f}_{s.pitch:.1f}_{s.roll:.1f}_{s.eye_width}_{tag}.jpg"
+    cv2.imwrite(str(STILLS / name), img, [cv2.IMWRITE_JPEG_QUALITY, 93])
+    olds = sorted(STILLS.glob("*.jpg"), key=lambda p: p.stat().st_mtime)
+    for p in olds[:-40]:
+        p.unlink(missing_ok=True)
+    return {"url": f"/api/stills/{name}", "seconds": secs, "stitch": tag, "mode": s.mode,
+            "width": img.shape[1], "height": img.shape[0]}
+
+
+@app.get("/api/stills/{name}")
+def get_still(name: str):
+    p = STILLS / Path(name).name
+    if not p.exists():
+        raise HTTPException(404)
+    return FileResponse(p, media_type="image/jpeg")
 
 
 @app.get("/api/jobs")
