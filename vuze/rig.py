@@ -94,24 +94,43 @@ class Rig:
         return tx.astype(np.float32), ty.astype(np.float32), theta, valid
 
 
+def _seq(node) -> np.ndarray:
+    return np.array([node.at(k).real() for k in range(node.size())])
+
+
 def load_rig(yml: str | Path, layout: dict[int, tuple[int, int, int]] | None = None, **kw) -> Rig:
     fs = cv2.FileStorage(str(yml), cv2.FILE_STORAGE_READ)
     root = fs.getNode("CamModel_V2_Set")
     cams = []
+    old_format = root.getNode("CAM_0").getNode("CamCenter").empty()
     for i in range(8):
         n = root.getNode(f"CAM_{i}")
-        poly = np.array([n.getNode(f"DistortionCoeffs_{j}").real() for j in range(11)])
+        R = n.getNode("R").mat()
+        if old_format:
+            # 2017 Vuze Studio format: Kannala-Brandt k1..k4 as one vector, camera 0 at the origin.
+            # Same camera model: r = f (theta + k1 theta^3 + k2 theta^5 + k3 theta^7 + k4 theta^9)
+            k = _seq(n.getNode("DistortionCoeffs"))
+            poly = np.zeros(11); poly[0] = 1.0; poly[2:10:2] = k[:4]
+            C = -R.T @ n.getNode("t").mat().ravel()
+        else:
+            poly = np.array([n.getNode(f"DistortionCoeffs_{j}").real() for j in range(11)])
+            C = n.getNode("CamCenter").mat().ravel()
+        cc = n.getNode("ImageCircleCenter")
+        fov = n.getNode("Fov_deg")
         cams.append(Camera(
             idx=i,
             K=n.getNode("K").mat(),
-            R=n.getNode("R").mat(),
-            C=n.getNode("CamCenter").mat().ravel(),
+            R=R,
+            C=C,
             poly=poly,
-            circle_c=np.array(n.getNode("ImageCircleCenter").mat()).ravel() if not n.getNode("ImageCircleCenter").isSeq()
-            else np.array([n.getNode("ImageCircleCenter").at(k).real() for k in range(2)]),
+            circle_c=_seq(cc) if cc.isSeq() else np.array(cc.mat()).ravel(),
             circle_r=n.getNode("ImageCircleRadius").real(),
-            fov_deg=n.getNode("Fov_deg").real(),
+            fov_deg=fov.real() if not fov.empty() else 104.0,
         ))
+    if old_format:                       # re-centre on the rig centre, as the newer format does
+        mean = np.mean([c.C for c in cams], axis=0)
+        for c in cams:
+            c.C = c.C - mean
     fs.release()
     layout = layout or DEFAULT_LAYOUT
     for c in cams:

@@ -30,6 +30,8 @@ class OdsRenderer:
         self.rig, self.width, self.height = rig, width, height
         self.occlusion = occlusion
         self.used: set[int] = set()        # cameras that contributed to any render so far
+        self.lowfreq_blend = os.environ.get("VUZE_LOWFREQ", "1") == "1"
+        self.quality_k = float(os.environ.get("VUZE_QK", "3"))
         # off-axis falloff: lens sharpness and colour fall off strongly towards the fisheye edge
         tf = os.environ.get("VUZE_THETA", "60,90").split(",")
         self.theta_fade = (math.radians(float(tf[0])), math.radians(float(tf[1])))
@@ -70,6 +72,7 @@ class OdsRenderer:
         imgs: dict[int, torch.Tensor] = {}
         ws: dict[int, torch.Tensor] = {}
         det = torch.zeros((3, H, W), device=DEV) if detail is not None and detail_strength > 0 else None
+        conf = torch.zeros((H, W), device=DEV)      # absolute quality of the best camera per pixel
         for y0 in range(0, H, self.chunk):
             rows = slice(y0, min(H, y0 + self.chunk))
             d, o, r = self._rays(rows, eye)
@@ -86,6 +89,7 @@ class OdsRenderer:
                 e_num += img * w; e_w += w
                 if dimg is not None:
                     e_det += dimg * w
+            conf[rows] = self._emax
             if det is not None:
                 # Detail shared by both eyes: from the cameras nearest the *centre* ray through the 3D point,
                 # so invented texture is identical in L and R and sits at the right depth. Where the centre
@@ -113,15 +117,47 @@ class OdsRenderer:
             band = 1 - _smoothstep(math.radians(50), math.radians(65), self.lat.abs())[:, None]
             refined = self._flow_blend(out.clone(), keys, imgs, Wst * (band > 0))
             out = out + (refined - out) * band[None]
+        if self.lowfreq_blend and len(keys) > 1:
+            out = out + self._lowfreq_correction(keys, imgs, Wst)
         # fill directions no camera sees (nadir under the rig) smoothly from their surroundings
+        # Directions seen only by the outermost sensor-edge pixels of a camera (the zenith: the tile crops
+        # the image circle there) get dark, purple-fringed colour; fade those into a smooth fill too.
         cover = Wst.sum(0)
-        if bool((cover < 1e-4).any()):
+        alpha = _smoothstep(0.004, 0.03, conf) * (cover > 1e-4)
+        if bool((alpha < 1).any()):
             from .depth import fill_holes
-            k = (cover > 1e-4).float()[None, None]
-            out = torch.where(k[0] > 0, out, fill_holes(out[None] * k, k, levels=9)[0])
+            k = (alpha > 0.5).float()[None, None]
+            filled = fill_holes(out[None] * k, k, levels=9)[0]
+            out = alpha[None] * out + (1 - alpha[None]) * filled
         if det is not None:
-            out = out + detail_strength * det
+            out = out + detail_strength * det * alpha[None]
         return out.clamp_(0, 1)
+
+    def _lowfreq_correction(self, keys, imgs, Wst, down: int = 8, sigma_deg: float = 6.0):
+        """Two-band blending: the low frequencies (colour, brightness, flare) of the cameras are blended
+        with much wider transitions than the detail, so lens-to-lens differences the global photometric
+        model can't explain (sun glare, local vignetting error) fade out smoothly instead of forming an
+        edge. Returns the change to apply to the sharp blend."""
+        H, W = Wst.shape[-2:]
+        h, w = max(8, H // down), max(8, W // down)
+        px_per_deg = w / max(1e-6, math.degrees(float(self.lon[-1] - self.lon[0])))
+        sig = max(1.0, sigma_deg * px_per_deg)
+        k = int(3 * sig) | 1
+        def blur(x):                                       # separable Gaussian, x (N,C,h,w)
+            g = torch.exp(-((torch.arange(k, device=DEV) - k // 2) ** 2) / (2 * sig * sig)); g = g / g.sum()
+            C = x.shape[1]
+            x = F.conv2d(F.pad(x, (k // 2, k // 2, 0, 0), mode="replicate"), g.view(1, 1, 1, k).expand(C, 1, 1, k), groups=C)
+            return F.conv2d(F.pad(x, (0, 0, k // 2, k // 2), mode="replicate"), g.view(1, 1, k, 1).expand(C, 1, k, 1), groups=C)
+        small_w = F.interpolate(Wst[:, None], size=(h, w), mode="area")            # (n,1,h,w)
+        cov = (small_w > 1e-4).float()
+        small_i = torch.stack([F.interpolate(imgs[kk][None], size=(h, w), mode="area")[0] for kk in keys])  # (n,3,h,w)
+        # each camera's low-pass, by normalised convolution over its own coverage
+        low_i = blur(small_i * cov) / blur(cov).clamp(min=1e-4)
+        sharp = (small_w * low_i).sum(0) / small_w.sum(0).clamp(min=1e-6)
+        wide_w = blur(small_w) * cov
+        wide = (wide_w * low_i).sum(0) / wide_w.sum(0).clamp(min=1e-6)
+        delta = torch.where(small_w.sum(0) > 1e-4, wide - sharp, torch.zeros_like(wide))
+        return F.interpolate(delta[None], size=(H, W), mode="bilinear", align_corners=False)[0]
 
     def _flow_blend(self, out, keys, imgs, Wst, max_side: int = 1024, margin: int = 64, max_flow_px: float = 40.0):
         from .depth import flow
@@ -275,17 +311,23 @@ class OdsRenderer:
             e = valid * q * _smoothstep(0.0, 40.0, edge)
             if e.max() < 1e-4:
                 continue
+            e0 = e
             e = e * (0.002 + 0.998 * self._visibility(cam, gx, gy, rn))   # occluded cameras: last resort only
-            cand.append((cam, perp, gx, gy, theta, e))
+            cand.append((cam, perp, gx, gy, theta, e, e0))
         if not cand:
+            self._emax = torch.zeros(P.shape[:2], device=DEV)
             return
-        # cost = squared ray distance - sigma^2 log(quality): weights are exp(-(cost - best)/sigma^2), i.e.
-        # quality x proximity, scaled so the best camera always has weight 1. Continuous everywhere (no
-        # switching seams) and never vanishing while any camera sees the point.
+        self._emax = torch.stack([c[-1] for c in cand]).amax(0)      # quality ignoring occlusion
+        # cost = squared ray distance - k sigma^2 log(quality): weights are exp(-(cost - best)/sigma^2), i.e.
+        # quality^k x proximity, scaled so the best camera always has weight 1. Continuous everywhere (no
+        # switching seams) and never vanishing while any camera sees the point. k=3: a camera looking at a
+        # point from the edge of its fisheye loses even if its ray is closer - the edges see things right
+        # next to the rig (tent straps, the operator) that the depth can't know about, and are softer.
         s2 = sig * sig
-        costs = [perp * perp - s2 * torch.log(e.clamp(min=1e-8)) for _, perp, *_r, e in cand]
+        qk = self.quality_k * self.sigma * self.sigma
+        costs = [perp * perp - qk * torch.log(e.clamp(min=1e-8)) for _, perp, *_r, e, _e0 in cand]
         best = torch.stack(costs).amin(0)
-        for (cam, perp, gx, gy, theta, e), cost in zip(cand, costs):
+        for (cam, perp, gx, gy, theta, e, _e0), cost in zip(cand, costs):
             w = torch.exp(-((cost - best) / s2).clamp(max=60)) * (e > 0)
             if w.max() < 1e-4:
                 continue
@@ -296,11 +338,16 @@ class OdsRenderer:
             ext = None
             if extra is not None:
                 ext = F.grid_sample(extra[cam.stream][None], grid, mode="bicubic", padding_mode="border", align_corners=False)[0]
+            # blown highlights: a clipped pixel says only "at least this bright". Prefer cameras that
+            # are not clipped there, and keep clipped areas neutral white instead of tinting them with
+            # this camera's colour/vignetting correction.
+            clip = _smoothstep(0.90, 0.985, img.amax(0))
+            w = w * (1.0 - 0.97 * clip)
             if photometric is not None:
-                corr = photometric.correction(cam.idx, theta.clamp(max=math.radians(100)))
-                img = img * corr
+                img, slope = photometric.apply(cam.idx, img, theta.clamp(max=math.radians(100)))
+                img = img + clip[None] * (img.amax(0, keepdim=True) - img)
                 if ext is not None:
-                    ext = ext * corr
+                    ext = ext * slope * (1.0 - clip[None])
             keep = w[None] > 0
             img = torch.where(keep, img, torch.zeros_like(img))   # no stray values outside coverage
             if ext is not None:

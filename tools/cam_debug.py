@@ -16,12 +16,19 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--t", type=float, default=31.0); ap.add_argument("--eye", default="L")
 ap.add_argument("--yaw", type=float, default=127); ap.add_argument("--pitch", type=float, default=-5)
 ap.add_argument("--crop", default="2300,2500,1500,1300"); ap.add_argument("--occ", type=int, default=0)
+ap.add_argument("--video", default=SRC); ap.add_argument("--mode", default="vr180", choices=["vr180", "360"])
+ap.add_argument("--eye-width", type=int, default=3840)
 a = ap.parse_args()
+SRC = a.video
 x, y, w, h = map(int, a.crop.split(","))
 rig = load_rig(str(next(Path(SRC).parent.glob("VUZ*.yml"))), LAYOUT)
 rd = [StreamReader(SRC, i, 3200, 2176, a.t, 0.05) for i in range(2)]
 streams = [nv12_to_rgb(torch.frombuffer(bytearray(r.read()), dtype=torch.uint8).to(DEV), 3200, 2176) for r in rd]
-st = hq.HQStitcher(rig, 3840, 3840, View(a.yaw, a.pitch, 0), (-math.pi / 2, math.pi / 2), hq.HQOptions(flow_refine=False, occlusion=bool(a.occ)))
+ew = a.eye_width
+if a.mode == "360":
+    st = hq.HQStitcher(rig, ew, ew // 2, View(a.yaw, a.pitch, 0), (-math.pi, math.pi), hq.HQOptions(flow_refine=False, occlusion=bool(a.occ)))
+else:
+    st = hq.HQStitcher(rig, ew, ew, View(a.yaw, a.pitch, 0), (-math.pi / 2, math.pi / 2), hq.HQOptions(flow_refine=False, occlusion=bool(a.occ)))
 st.ods.keep_debug = True
 L, R = st(streams)
 dbg = st.ods.debug[a.eye]
