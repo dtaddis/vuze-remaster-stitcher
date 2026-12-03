@@ -167,15 +167,17 @@ function syncInspector() {
 function estimateSpeed(st) {
   const px = (st.mode === "180" ? 2 * st.eye_width * st.eye_width : st.eye_width * st.eye_width) / 29.5e6;
   if (st.stitch !== "hq") return { fps: Math.min(37, 18 / Math.max(px, 0.05)) };
-  // measured at VR180 3840/eye (px = 1): ~3.7 s/frame, ~7 s/frame with Real-ESRGAN 2x
-  // (includes ~0.5 s for the motion-compensated temporal filter of the 8 lens views)
+  // measured at VR180 (pipelined render loop): 2.3 s/frame at 2880/eye, 2.7 at 3840/eye (px = 1),
+  // 5.9 with Real-ESRGAN 2x (includes the motion-compensated temporal filter of the 8 lens views)
   const m = (S.models || []).find(m => m.id === st.sr_model);
   let sr = 0;
   if (m && m.video) {
-    // FlashVSR pre-pass: per lens the view uses (~5 for VR180, 8 for 360) per frame, +30% for chunk warm-up
-    sr = m.cost * (st.mode === "180" ? 5 : 8) * 1.3 + 0.3 + 0.3 * px;
-  } else if (st.sr_model) sr = 2.8 + 0.5 * px;
-  const spf = 1.7 + 1.1 * px + (st.flow_refine ? 0.9 * px : 0) + sr;
+    // FlashVSR pre-pass: per lens the view uses (~5 for VR180, 8 for 360) per frame, +30% for v1.1's chunk
+    // warm-up (FlashVSR+ streams each lens continuously)
+    const warm = m.id.startsWith("flashvsr-plus") ? 1.0 : 1.3;
+    sr = m.cost * (st.mode === "180" ? 5 : 8) * warm + 0.3 + 0.5 * px;
+  } else if (st.sr_model) sr = 2.7 + 0.5 * px;
+  const spf = 1.76 + 0.4 * px + (st.flow_refine ? 0.54 * px : 0) + sr;
   return { fps: 1 / spf };
 }
 function fmtDuration(s) {

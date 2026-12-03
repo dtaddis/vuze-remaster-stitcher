@@ -26,11 +26,12 @@ def _smoothstep(e0, e1, x):
 class OdsRenderer:
     def __init__(self, rig: Rig, width: int, height: int, view: View = View(),
                  lon_range=(-math.pi, math.pi), ipd_mm: float = 64.0, sigma_mm: float = 18.0,
-                 pole_fade=(50.0, 85.0), chunk_rows: int = 512, occlusion: bool = True):
+                 pole_fade=(50.0, 85.0), chunk_rows: int = 1024, occlusion: bool = True):
         self.rig, self.width, self.height = rig, width, height
         self.occlusion = occlusion
         self.used: set[int] = set()        # cameras that contributed to any render so far
         self.used_frac: dict[int, float] = {}   # camera -> largest share of output pixels it weighted > 5%
+        self._wcount: dict = {}                  # (pass, camera) -> pixel count this render (GPU tensors)
         self.lowfreq_blend = os.environ.get("VUZE_LOWFREQ", "1") == "1"
         self.quality_k = float(os.environ.get("VUZE_QK", "3"))
         self.consensus_tau = float(os.environ.get("VUZE_CONSENSUS", "0.12"))
@@ -75,6 +76,7 @@ class OdsRenderer:
         ws: dict[int, torch.Tensor] = {}
         det = torch.zeros((3, H, W), device=DEV) if detail is not None and detail_strength > 0 else None
         conf = torch.zeros((H, W), device=DEV)      # absolute quality of the best camera per pixel
+        self._wcount = {}
         for y0 in range(0, H, self.chunk):
             rows = slice(y0, min(H, y0 + self.chunk))
             d, o, r = self._rays(rows, eye)
@@ -82,7 +84,8 @@ class OdsRenderer:
             P = o + d * t[..., None]
             shp = P.shape[:2]
             e_num, e_det, e_w = torch.zeros((3,) + shp, device=DEV), torch.zeros((3,) + shp, device=DEV), torch.zeros(shp, device=DEV)
-            for ci, img, w, dimg in self._samples(streams, P, o, d, photometric, extra=detail if det is not None else None):
+            for ci, img, w, dimg in self._samples(streams, P, o, d, photometric, extra=detail if det is not None else None,
+                                                  tag="eye"):
                 if ci not in imgs:
                     imgs[ci] = torch.zeros((3, H, W), device=DEV)
                     ws[ci] = torch.zeros((H, W), device=DEV)
@@ -100,13 +103,18 @@ class OdsRenderer:
                 dc = P / P.norm(dim=-1, keepdim=True)
                 c_num, c_det, c_w = torch.zeros((3,) + shp, device=DEV), torch.zeros((3,) + shp, device=DEV), torch.zeros(shp, device=DEV)
                 for ci, img, w, dimg in self._samples(streams, P, torch.zeros_like(P), dc, photometric,
-                                                      sigma=self.sigma * 0.6, extra=detail):
+                                                      sigma=self.sigma * 0.6, extra=detail, tag="centre"):
                     c_num += img * w; c_det += dimg * w; c_w += w
                 ew, cw = e_w.clamp(min=1e-6), c_w.clamp(min=1e-6)
                 diff = ((e_num / ew - c_num / cw).abs().amax(0))[None, None]
                 diff = F.max_pool2d(diff, 5, 1, 2)[0, 0]                  # be conservative right at the edge
                 g = torch.exp(-(diff / 0.035) ** 2)
                 det[:, rows] = g * (c_det / cw) + (1 - g) * (e_det / ew)
+        if self._wcount:                          # one sync per render
+            ks = list(self._wcount)
+            vals = torch.stack([self._wcount[k] for k in ks]).tolist()
+            for (_, ci), v in zip(ks, vals):
+                self.used_frac[ci] = max(self.used_frac.get(ci, 0.0), v / (H * W))
         keys = sorted(imgs)
         if getattr(self, "keep_debug", False):
             self.debug = {**getattr(self, "debug", {}), eye: {"imgs": imgs, "ws": ws}}
@@ -309,14 +317,14 @@ class OdsRenderer:
         rel = (nearest - dist) / dist             # < 0: something nearer than the point is in the way
         return _smoothstep(-0.25, -0.08, rel)
 
-    def _samples(self, streams, P, o, d, photometric=None, sigma=None, extra=None, track=True):
+    def _samples(self, streams, P, o, d, photometric=None, sigma=None, extra=None, track=True, tag="eye"):
         """Yield (camera index, colour (3,h,w), weight (h,w), extra colour or None) for every camera that
         contributes; extra: optional second set of per-stream images (SR detail) sampled at the same points.
         Weights favour cameras whose centre lies close to the eye ray (little parallax error). Distances are
         taken relative to the closest camera that actually sees the point (in its image circle, not
         occluded), so coverage never vanishes just because the ideal camera can't see it."""
         sig = sigma or self.sigma
-        cand = []
+        geo = []
         for cam, C in zip(self.rig.cams, self.centres):
             v = C - o
             perp = (v - (v * d).sum(-1, keepdim=True) * d).norm(dim=-1)
@@ -326,11 +334,17 @@ class OdsRenderer:
             q = torch.maximum(_smoothstep(self.theta_fade[1], self.theta_fade[0], theta) ** 2,
                               0.02 * _smoothstep(math.radians(103), math.radians(92), theta))   # last resort near the poles
             e = valid * q * _smoothstep(0.0, 40.0, edge)
-            if e.max() < 1e-4:
+            geo.append((cam, perp, gx, gy, theta, e, rn))
+        # which cameras see this strip at all: one GPU->CPU sync for all of them, not one each
+        seen = torch.stack([g[5].amax() for g in geo]).tolist()
+        cand = []
+        for (cam, perp, gx, gy, theta, e, rn), m in zip(geo, seen):
+            if m < 1e-4:
                 continue
             e0 = e
             e = e * (0.002 + 0.998 * self._visibility(cam, gx, gy, rn))   # occluded cameras: last resort only
             cand.append((cam, perp, gx, gy, theta, e, e0))
+        del geo
         if not cand:
             self._emax = torch.zeros(P.shape[:2], device=DEV)
             return
@@ -344,16 +358,18 @@ class OdsRenderer:
         qk = self.quality_k * self.sigma * self.sigma
         costs = [perp * perp - qk * torch.log(e.clamp(min=1e-8)) for _, perp, *_r, e, _e0 in cand]
         best = torch.stack(costs).amin(0)
-        for (cam, perp, gx, gy, theta, e, _e0), cost in zip(cand, costs):
-            w = torch.exp(-((cost - best) / s2).clamp(max=60)) * (e > 0)
-            if w.max() < 1e-4:
+        wts = [torch.exp(-((cost - best) / s2).clamp(max=60)) * (c[5] > 0) for c, cost in zip(cand, costs)]
+        wmax = torch.stack([w.amax() for w in wts]).tolist()                # again one sync for all
+        for (cam, perp, gx, gy, theta, e, _e0), w, m in zip(cand, wts, wmax):
+            if m < 1e-4:
                 continue
             if track:
                 self.used.add(cam.idx)
                 # share of the output where this camera carries real weight (for choosing which lenses
-                # a video-SR pre-pass needs)
-                f = float((w > 0.05).float().mean())
-                self.used_frac[cam.idx] = max(self.used_frac.get(cam.idx, 0.0), f)
+                # a video-SR pre-pass needs); counted on the GPU, summed over the strips of a render
+                k = (tag, cam.idx)
+                cnt = (w > 0.05).sum()
+                self._wcount[k] = self._wcount[k] + cnt if k in self._wcount else cnt
             grid = to_grid(gx, gy)[None]
             img = F.grid_sample(streams[cam.stream][None], grid, mode="bicubic", padding_mode="border", align_corners=False)[0]
             ext = None

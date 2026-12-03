@@ -35,7 +35,8 @@ LIBRARY_CACHE = WORK / "library.json"
 for d in (PROXIES, PROJECTS, STILLS):
     d.mkdir(parents=True, exist_ok=True)
 
-DEFAULT_STATE = {"roots": [r"H:\Photos1"], "output_dir": str(ROOT / "output"), "proxy_fps": 55.0}
+DEFAULT_STATE = {"roots": [r"H:\Photos1" if Path(r"H:\Photos1").is_dir() else str(Path.home() / "Videos")],
+                 "output_dir": str(ROOT / "output"), "proxy_fps": 55.0}
 SETTING_KEYS = {f.name for f in fields(RenderSettings)}
 LIBRARY_VERSION = 2          # bump when clip discovery changes, to rescan instead of using the cache
 

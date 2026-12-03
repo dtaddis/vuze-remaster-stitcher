@@ -3,6 +3,7 @@ panorama with temporal smoothing -> photometric matching -> optional SR detail l
 smoothing -> depth-based ODS rendering for both eyes."""
 from __future__ import annotations
 
+import copy
 import math
 from dataclasses import dataclass
 
@@ -69,9 +70,20 @@ class HQStitcher:
 
     @torch.no_grad()
     def __call__(self, streams: list[torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.finish(self.prepare(streams))
+
+    @property
+    def pipelinable(self) -> bool:
+        """prepare() of the next frame may run while finish() of this one is still running (render()
+        does that on two CUDA streams). Not with a per-frame single-image upscaler: it chooses its lenses
+        from the cameras the previous frame's render used."""
+        return self.up is None
+
+    @torch.no_grad()
+    def prepare(self, streams: list[torch.Tensor]) -> "Prepared":
+        """Everything up to the eye renders: temporal filtering, depth, colour model, SR detail."""
         self._raw = streams
-        if self.sr_source is not None:              # read in step with the frames, exactly once per frame
-            self._src_detail = self.sr_source.detail(streams)
+        src_detail = self.sr_source.detail(streams) if self.sr_source is not None else None   # once per frame, in order
         if self.mcf is not None:                        # temporal state: run exactly once per frame
             try:
                 streams = self.mcf(streams)
@@ -79,13 +91,22 @@ class HQStitcher:
                 torch.cuda.empty_cache()
                 streams = self.mcf(streams)
         try:
-            return self._frame(streams)
+            return self._prepare(streams, src_detail)
         except torch.OutOfMemoryError:
             # usually fragmentation of the capped cache: release it and try the frame once more
             torch.cuda.empty_cache()
-            return self._frame(streams)
+            return self._prepare(streams, src_detail)
 
-    def _frame(self, streams: list[torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
+    @torch.no_grad()
+    def finish(self, f: "Prepared") -> tuple[torch.Tensor, torch.Tensor]:
+        """Both eye renders of a prepared frame."""
+        try:
+            return self._finish(f)
+        except torch.OutOfMemoryError:
+            torch.cuda.empty_cache()
+            return self._finish(f)
+
+    def _prepare(self, streams: list[torch.Tensor], src_detail) -> "Prepared":
         o = self.opts
         pds = depth.pair_disparities(self.pairs, streams, iters=o.raft_iters)
         if self.n % o.photometric_every == 0:
@@ -100,7 +121,7 @@ class HQStitcher:
         self.last_range = rng
         detail = None
         if self.sr_source is not None:
-            detail = self._src_detail
+            detail = src_detail
             if self.mcf is not None and o.sr_temporal > 0:
                 detail = [self.mcf.detail(i, d) for i, d in enumerate(detail)]
         elif self.up is not None:
@@ -118,7 +139,21 @@ class HQStitcher:
                 detail.append(d)
         if self.n % o.photometric_every == 0:
             self.ods.used = set()
-        L = self.ods.render(streams, rng, "L", photometric=self.pm, detail=detail, detail_strength=o.sr_strength, flow_refine=o.flow_refine)
-        R = self.ods.render(streams, rng, "R", photometric=self.pm, detail=detail, detail_strength=o.sr_strength, flow_refine=o.flow_refine)
         self.n += 1
+        # the colour model is refitted by reassigning its tensors, so a shallow copy is a stable snapshot
+        # for renders that may still be running when the next frame refits it
+        return Prepared(streams, rng, detail, copy.copy(self.pm))
+
+    def _finish(self, f: "Prepared") -> tuple[torch.Tensor, torch.Tensor]:
+        o = self.opts
+        L = self.ods.render(f.streams, f.rng, "L", photometric=f.pm, detail=f.detail, detail_strength=o.sr_strength, flow_refine=o.flow_refine)
+        R = self.ods.render(f.streams, f.rng, "R", photometric=f.pm, detail=f.detail, detail_strength=o.sr_strength, flow_refine=o.flow_refine)
         return L, R
+
+
+@dataclass
+class Prepared:
+    streams: list
+    rng: torch.Tensor
+    detail: list | None
+    pm: Photometric

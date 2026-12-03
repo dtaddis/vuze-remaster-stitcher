@@ -2,15 +2,27 @@
 
 Re-stitches and remasters footage from the Vuze and Vuze+ 3D 360 cameras (8 lenses, 4 stereo pairs) into a 360 over-under or VR180 side-by-side equirect video. See [PLAN.md](PLAN.md) for the roadmap.
 
-Requirements: Windows, an NVIDIA GPU, ffmpeg (looked up in `C:\Program Files\ffmpeg\bin`, `VUZE_FFMPEG_DIR` or `PATH`) and [uv](https://docs.astral.sh/uv/).
+Requirements: Windows, an NVIDIA GPU (24 GB for the FlashVSR+ upscaler), ffmpeg with NVENC (looked up in `C:\Program Files\ffmpeg\bin`, `VUZE_FFMPEG_DIR` or `PATH`; e.g. a full build from [gyan.dev](https://www.gyan.dev/ffmpeg/builds/)) and [uv](https://docs.astral.sh/uv/) (the installer offers to install it).
 
-## Editor
+## Install and run
+
+Double-click **install.bat**, or in PowerShell:
+
+```powershell
+.\install.ps1 -FlashVSRPlus
+```
+
+It checks the GPU and ffmpeg, then creates the Python environment (~4.5 GB) and fetches Real-ESRGAN 2x. `-FlashVSRPlus` also installs the FlashVSR+ upscaler into `..\flashvsr-plus`: its code, its own environment and ~7 GB of weights. Leave it out for a quicker install and add it later. `-SwinIR` adds the SwinIR model. Re-running the installer keeps whatever is already in place.
+
+Then double-click **run.bat**, or:
 
 ```powershell
 uv run python -m editor
 ```
 
 The editor opens at http://127.0.0.1:8180.
+
+## Editor
 
 - **Library** (left): Vuze and Vuze+ clips found under the library folders (default `H:\Photos1`; change them with **Folders…**). A clip counts as Vuze footage if it has a calibration file (`VUZ*.yml` / `VZP*.yml`) or the camera's `.CSV` log next to it.
   - **Calibration:** a clip uses its camera's own calibration file, from its folder or (matched by the serial number in the CSV) from anywhere in the library. If that camera's file can't be found, another camera of the same model stands in (or the bundled nominal one, `vuze/calib/`), marked **borrowed calib**, and before rendering it is refined from the clip itself (see below).
@@ -43,11 +55,11 @@ uv run python tools/render.py "H:\...\HET_0001\HET_0001.MP4" --mode 180 --eye-wi
 
 `--hq` selects the depth + flow stitch (`--no-flow`, `--ipd 64`). `--sr` names a model from `work/models/sr/` (`realesrgan-x2`, or the file name of any spandrel-compatible model), and `--sr-strength` scales its detail.
 
-Speed on an RTX 4090, VR180 at 3840 per eye: about 3.2 s/frame for `--hq` and 6.3 s/frame with `--sr`. The basic stitch runs in real time.
+Speed on an RTX 4090, VR180 at 3840 per eye: about 2.7 s/frame for `--hq` and 5.9 s/frame with `--sr realesrgan-x2`. The basic stitch runs in real time. The HQ stitch overlaps the next frame's depth with this frame's eye rendering on a second thread (`VUZE_PIPELINE=0` turns that off; the output is the same).
 
-FlashVSR runs in a separate Python environment that has it installed (by default the ComfyUI one of `D:\dtaddis\ai-remaster-pipeline`, with the `ComfyUI-FlashVSR_Ultra_Fast` node and `models/FlashVSR-v1.1`): set `VUZE_FLASHVSR_PYTHON` and `VUZE_FLASHVSR_COMFY` to point elsewhere.
+FlashVSR runs in a separate Python environment that has it installed (by default the ComfyUI one of an `ai-remaster-pipeline` folder beside this project, with the `ComfyUI-FlashVSR_Ultra_Fast` node and `models/FlashVSR-v1.1`): set `VUZE_FLASHVSR_PYTHON` and `VUZE_FLASHVSR_COMFY` to point elsewhere.
 
-FlashVSR+ (OpenImagingLab/FlashVSR_Plus, Apache-2.0) runs from its own checkout, by default `D:\dtaddis\flashvsr-plus` (`VUZE_FLASHVSR_PLUS_REPO`), with a `.venv` there (`VUZE_FLASHVSR_PLUS_PYTHON`) and the turbo weights from `ruchangyao/FlashVSR_plus` in `ckpts/turbo/` plus `ckpts/TCDecoder.ckpt`. Setup on Windows: Python 3.12 venv, `torch==2.11.0` (cu128), `triton-windows>=3.7,<3.8`, `einops imageio imageio-ffmpeg numpy opencv-python-headless Pillow safetensors tqdm`, then `uv pip install --no-deps -e operators/flashvsr_attn -e .` (`--no-deps` because the attention package asks for `triton`, which has no Windows wheel; `triton-windows` provides it).
+FlashVSR+ (OpenImagingLab/FlashVSR_Plus, Apache-2.0) runs from its own checkout, by default `flashvsr-plus` beside this project (`VUZE_FLASHVSR_PLUS_REPO`), with a `.venv` there (`VUZE_FLASHVSR_PLUS_PYTHON`) and the turbo weights from `ruchangyao/FlashVSR_plus` in `ckpts/turbo/` plus `ckpts/TCDecoder.ckpt`. `install.ps1 -FlashVSRPlus` sets it up. By hand on Windows: Python 3.12 venv, `torch==2.11.0` (cu128), `triton-windows>=3.7,<3.8`, `einops imageio imageio-ffmpeg numpy opencv-python-headless Pillow safetensors tqdm`, then `uv pip install --no-deps -e operators/flashvsr_attn -e .` (`--no-deps` because the attention package asks for `triton`, which has no Windows wheel; `triton-windows` provides it).
 
 Tuning knobs for experiments (environment variables):
 - `VUZE_QK`: how strongly lens-edge quality beats ray proximity (default 3).
@@ -57,6 +69,7 @@ Tuning knobs for experiments (environment variables):
 - `VUZE_MCF`: strength of the motion-compensated temporal filter (default 0.6; 0 turns it off).
 - `VUZE_CONSENSUS`: disagreement threshold for the seam switch (default 0.12; 0 turns it off).
 - `VUZE_VRAM_FRACTION`: GPU memory cap (default 0.7).
+- `VUZE_FVSR_RESIDENT=0`: makes the FlashVSR+ worker move its model off the GPU while decoding (~20% slower). By default it keeps it there when nvidia-smi shows room for the measured peak plus `VUZE_FVSR_MARGIN_GB` (default 0.5); running out of VRAM on Windows spills into system memory, which is much slower.
 
 Debug tools:
 - `tools/seam_map.py`: shows where lenses are blended.

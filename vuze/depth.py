@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 import os
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -86,16 +87,55 @@ def build_pairs(rig: Rig, px_per_deg: float = 6.0) -> list[VirtualPair]:
 # ----------------------------------------------------------------------------------------------
 # disparity
 # ----------------------------------------------------------------------------------------------
-_RAFT = None
+_RAFT = threading.local()
 
 
 def raft():
-    global _RAFT
-    if _RAFT is None:
+    """RAFT, one instance per thread: the model keeps the correlation pyramid of the current call on the
+    module, so two threads (pipelined rendering) must not share one. The weights are small (~20 MB)."""
+    m = getattr(_RAFT, "m", None)
+    if m is None:
         os.environ.setdefault("TORCH_HOME", str(MODELS / "torch"))
         from torchvision.models.optical_flow import Raft_Large_Weights, raft_large
-        _RAFT = raft_large(weights=Raft_Large_Weights.C_T_SKHT_V2).to(DEV).eval()
-    return _RAFT
+        m = _RAFT.m = raft_large(weights=Raft_Large_Weights.C_T_SKHT_V2).to(DEV).eval()
+        # Under autocast the correlation pyramid is built in fp16 but grid_sample (its lookup) runs in fp32,
+        # so every one of the 4 levels x `iters` lookups re-converted the whole volume. Converting it once
+        # gives bit-identical flow, ~35% faster at depth-pair sizes.
+        cb = m.corr_block
+        build = cb.build_pyramid
+
+        def build_pyramid(fmap1, fmap2):
+            build(fmap1, fmap2)
+            cb.corr_pyramid = [c.float() for c in cb.corr_pyramid]
+        cb.build_pyramid = build_pyramid
+        # torchvision builds the lookup offsets on the CPU and copies them to the GPU on every lookup;
+        # a copy from pageable memory waits for the GPU queue to drain, so RAFT never ran ahead of the GPU
+        # (48 waits per call: it was CPU-bound even on tiny images). Same offsets, kept on the GPU.
+        from torchvision.models.optical_flow._utils import grid_sample as _abs_grid_sample
+        side = 2 * cb.radius + 1
+        di = torch.linspace(-cb.radius, cb.radius, side)
+        delta = torch.stack(torch.meshgrid(di, di, indexing="ij"), dim=-1).to(DEV).view(1, side, side, 2)
+
+        def index_pyramid(centroids_coords):
+            b, _, h, w = centroids_coords.shape
+            c = centroids_coords.permute(0, 2, 3, 1).reshape(b * h * w, 1, 1, 2)
+            out = []
+            for vol in cb.corr_pyramid:
+                out.append(_abs_grid_sample(vol, c + delta, align_corners=True, mode="bilinear").view(b, h, w, -1))
+                c = c / 2
+            return torch.cat(out, dim=-1).permute(0, 3, 1, 2).contiguous()
+        cb.index_pyramid = index_pyramid
+        # ...and the pyramid (~0.5 GB at depth-pair sizes) stays on the module after the call; drop it, so it
+        # doesn't sit idle (e.g. while the FlashVSR pre-pass needs the room)
+        fwd = m.forward
+
+        def forward(*args, **kw):
+            try:
+                return fwd(*args, **kw)
+            finally:
+                cb.corr_pyramid = None
+        m.forward = forward
+    return m
 
 
 @torch.no_grad()
@@ -122,13 +162,38 @@ def rectify(pair: VirtualPair, streams: list[torch.Tensor]) -> tuple[torch.Tenso
     return L.clamp(0, 1), R.clamp(0, 1)
 
 
+_CORR_BUDGET = 2.6 * 2**30          # bytes of RAFT correlation pyramid per call
+
+
+def _corr_bytes(h: int, w: int) -> float:
+    """RAFT correlation pyramid per image (fp16 volume + the fp32 copy, 4 levels ~ 4/3)."""
+    n = (h // 8) * (w // 8)
+    return n * n * 6 * 4 / 3
+
+
 @torch.no_grad()
 def pair_disparities(pairs: list[VirtualPair], streams: list[torch.Tensor], iters: int = 16) -> list[PairDepth]:
+    rect = [rectify(p, streams) for p in pairs]
+    # one RAFT call per rectified size (L->R and R->L of every pair of that size): RAFT's cost at these
+    # sizes is mostly per call (Python/launch), and each batch item is computed independently
+    flows: dict[int, torch.Tensor] = {}
+    by_size: dict[tuple, list[int]] = {}
+    for i, (L, _) in enumerate(rect):
+        by_size.setdefault(tuple(L.shape[-2:]), []).append(i)
+    for (h, w), idx in by_size.items():
+        per = max(1, int(_CORR_BUDGET // (2 * _corr_bytes(h, w))))      # pairs per call within the budget
+        per = -(-len(idx) // -(-len(idx) // per))                         # split evenly
+        for j in range(0, len(idx), per):
+            part = idx[j:j + per]
+            A = torch.stack([x for i in part for x in (rect[i][0], rect[i][1])])
+            B = torch.stack([x for i in part for x in (rect[i][1], rect[i][0])])
+            fl = flow(A, B, iters)
+            for k, i in enumerate(part):
+                flows[i] = fl[2 * k:2 * k + 2]
     out = []
-    for p in pairs:
-        L, R = rectify(p, streams)
-        fl = flow(torch.stack([L, R]), torch.stack([R, L]), iters)   # L->R and R->L in one batch
-        f_lr, f_rl = fl[0], fl[1]
+    for i, p in enumerate(pairs):
+        L = rect[i][0]
+        f_lr, f_rl = flows[i][0], flows[i][1]
         disp = (-f_lr[0]).clamp(min=0)
         # left-right consistency: follow L->R then look up R->L there; should come back
         H, W = disp.shape

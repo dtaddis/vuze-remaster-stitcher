@@ -70,18 +70,27 @@ class MotionCompensatedFilter:
             return streams
         out, flows, gates = [], [], []
         order = [(0, 0), (0, 1), (1, 0), (1, 1)]
-        for si, (c, p, pr) in enumerate(zip(cur, self.prev, self.prev_raw)):
-            idx = list(range(4)) if active is None else [i for i, rc in enumerate(order) if rc in active[si]]
+        idxs = [list(range(4)) if active is None else [i for i, rc in enumerate(order) if rc in active[si]]
+                for si in range(len(cur))]
+        # flow for every active tile of both streams in ONE RAFT call (its cost here is mostly per call)
+        s = self.flow_scale
+        A = [F.interpolate(c[idx], scale_factor=s, mode="area") for c, idx in zip(cur, idxs) if idx]
+        B = [F.interpolate(pr[idx], scale_factor=s, mode="area") for pr, idx in zip(self.prev_raw, idxs) if idx]
+        allf = None
+        if A:
+            A, B = torch.cat(A), torch.cat(B)
+            per = max(1, int(depth._CORR_BUDGET // depth._corr_bytes(*A.shape[-2:])))
+            per = -(-A.shape[0] // -(-A.shape[0] // per))                 # even split: 8 -> 4 + 4, not 7 + 1
+            allf = torch.cat([depth.flow(A[j:j + per], B[j:j + per], self.iters)   # current -> previous
+                              for j in range(0, A.shape[0], per)])
+        k = 0
+        for si, (c, p, idx) in enumerate(zip(cur, self.prev, idxs)):
             res = c.clone()
             fl = torch.zeros((4, 2) + c.shape[-2:], device=DEV)
             gt = torch.zeros((4, 1) + c.shape[-2:], device=DEV)
             if idx:
-                ci, pi = c[idx], pr[idx]
-                s = self.flow_scale
-                a = F.interpolate(ci, scale_factor=s, mode="area")
-                b = F.interpolate(pi, scale_factor=s, mode="area")
-                f = torch.cat([depth.flow(a[j:j + 2], b[j:j + 2], self.iters)       # current -> previous
-                               for j in range(0, a.shape[0], 2)])
+                ci = c[idx]
+                f = allf[k:k + len(idx)]; k += len(idx)
                 f = F.interpolate(f, size=c.shape[-2:], mode="bilinear", align_corners=False) / s
                 wp, inside = _warp(p[idx], f)
                 # residual against the (clean) filtered history, smoothed, colour max

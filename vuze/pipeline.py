@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import math
 import os
+import queue
 import re
 import threading
 import time
@@ -255,6 +256,13 @@ def render(clip_video: str, calib: str, out_path: str | Path, s: RenderSettings,
                   audio_src=clip_video, audio_stream=s.audio_stream, audio_start=start, duration=dur, gop=s.gop)
     n, t0, last = 0, time.time(), 0.0
     p0 = 0.0 if src is None else src.share          # progress bar share already used by the pre-pass
+    cat_dim = 2 if s.mode == "180" else 1
+    # HQ: pipeline two frames. This thread runs the first half of frame t+1 (temporal filter, depth: mostly
+    # RAFT, long GPU kernels) while a second thread runs frame t's eye renders (thousands of small kernels
+    # driven from Python) on its own CUDA stream, so each fills the other's gaps. Same results as in order.
+    pipelined = (s.stitch == "hq" and getattr(st, "pipelinable", False)
+                 and os.environ.get("VUZE_PIPELINE", "1") == "1" and torch.cuda.is_available())
+    back = _EyeRenderThread(st, enc, cat_dim, s.bits) if pipelined else None
     try:
         while True:
             if cancel is not None and cancel.is_set():
@@ -265,9 +273,11 @@ def render(clip_video: str, calib: str, out_path: str | Path, s: RenderSettings,
             with torch.no_grad(), GPU_LOCK:
                 streams = [nv12_to_rgb(torch.frombuffer(b, dtype=torch.uint8).to(DEV, non_blocking=True), fw, fh)
                            for b in bufs]
-                L, R = st(streams)
-                frame = torch.cat([L, R], dim=2 if s.mode == "180" else 1)
-                enc.write(rgb_to_yuv420(frame, s.bits))
+                if back is not None:
+                    back.put(st.prepare(streams))
+                else:
+                    L, R = st(streams)
+                    enc.write(rgb_to_yuv420(torch.cat([L, R], dim=cat_dim), s.bits))
             n += 1
             now = time.time()
             if progress and (n == 1 or now - last > 1.0):
@@ -276,8 +286,12 @@ def render(clip_video: str, calib: str, out_path: str | Path, s: RenderSettings,
                 eta = (n_expected - n) * el / n
                 progress(min(p0 + (1 - p0) * n / n_expected, 0.999),
                          f"stitching {n}/{n_expected} frames, {rate}, {eta / 60:.0f} min left")
+        if back is not None:
+            back.close()
         enc.close()
     except BaseException:
+        if back is not None:
+            back.abort()
         enc.abort()
         if src is not None:
             src.close()
@@ -300,6 +314,76 @@ def render(clip_video: str, calib: str, out_path: str | Path, s: RenderSettings,
         progress(1.0, f"done: {n} frames in {el:.0f}s ({n / max(el, 1e-6):.1f} fps)")
     return {"frames": n, "seconds": el, "path": str(out_path), "settings": asdict(s)}
 
+
+
+class _EyeRenderThread:
+    """Second stage of the pipelined HQ render: eye renders + colour conversion + encoder hand-off, in
+    frame order, on its own CUDA stream. The queue holds one prepared frame, so the two stages stay at
+    most one frame apart."""
+
+    def __init__(self, st, enc, cat_dim: int, bits: int):
+        self.st, self.enc, self.cat_dim, self.bits = st, enc, cat_dim, bits
+        self.q: queue.Queue = queue.Queue(maxsize=1)
+        self.err: BaseException | None = None
+        self.stop = False
+        self.stream = torch.cuda.Stream()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def put(self, prepared):
+        ev = torch.cuda.Event()
+        ev.record()                                  # prepared tensors are complete on the producer's stream
+        while True:
+            if self.err is not None:
+                raise self.err
+            try:
+                self.q.put((prepared, ev), timeout=0.5)
+                return
+            except queue.Full:
+                continue
+
+    def _run(self):
+        try:
+            while True:
+                item = self.q.get()
+                if item is None or self.stop:
+                    return
+                prepared, ev = item
+                with torch.no_grad(), torch.cuda.stream(self.stream):
+                    self.stream.wait_event(ev)
+                    L, R = self.st.finish(prepared)
+                    # synchronous download: this stream's work is complete before the frame's tensors
+                    # (allocated on the producer's stream) are released below
+                    buf = rgb_to_yuv420(torch.cat([L, R], dim=self.cat_dim), self.bits)
+                del prepared, L, R
+                self.enc.write(buf)
+        except BaseException as e:  # noqa: BLE001  (re-raised on the producer's thread)
+            self.err = e
+            while True:                              # keep draining so the producer never blocks
+                try:
+                    if self.q.get(timeout=0.5) is None:
+                        return
+                except queue.Empty:
+                    continue
+
+    def close(self):
+        self.q.put(None)
+        self.thread.join()
+        if self.err is not None:
+            raise self.err
+
+    def abort(self):
+        self.stop = True
+        try:
+            while True:
+                self.q.get_nowait()
+        except queue.Empty:
+            pass
+        try:
+            self.q.put_nowait(None)
+        except queue.Full:
+            pass
+        self.thread.join(timeout=60)
 
 def _decode_at(clip_video: str, info: dict, t: float, n: int = 1) -> list[list[torch.Tensor]]:
     """n consecutive frames from time t: [[stream0, stream1], ...] on the GPU."""

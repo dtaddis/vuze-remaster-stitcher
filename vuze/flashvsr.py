@@ -21,6 +21,8 @@ Two backends, each in its own Python environment (settings via environment varia
 from __future__ import annotations
 
 import hashlib
+import logging
+import json
 import os
 import queue
 import subprocess
@@ -32,15 +34,19 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from .ffmpeg import tool
+from .ffmpeg import tool, video_info
 from .gpu import DEV
 from .rig import TILE_H, TILE_W
 
+log = logging.getLogger(__name__)
+
 ROOT = Path(__file__).resolve().parents[1]
 CACHE = ROOT / "work" / "sr_cache"
-PY = Path(os.environ.get("VUZE_FLASHVSR_PYTHON", r"D:\dtaddis\ai-remaster-pipeline\.venv\Scripts\python.exe"))
-COMFY = Path(os.environ.get("VUZE_FLASHVSR_COMFY", r"D:\dtaddis\ai-remaster-pipeline\tools\comfyui"))
-PLUS_REPO = Path(os.environ.get("VUZE_FLASHVSR_PLUS_REPO", r"D:\dtaddis\flashvsr-plus"))
+BESIDE = ROOT.parent              # the folder holding this project: install.ps1 puts FlashVSR+ there
+PY = Path(os.environ.get("VUZE_FLASHVSR_PYTHON",
+                         str(BESIDE / "ai-remaster-pipeline" / ".venv" / "Scripts" / "python.exe")))
+COMFY = Path(os.environ.get("VUZE_FLASHVSR_COMFY", str(BESIDE / "ai-remaster-pipeline" / "tools" / "comfyui")))
+PLUS_REPO = Path(os.environ.get("VUZE_FLASHVSR_PLUS_REPO", str(BESIDE / "flashvsr-plus")))
 PLUS_PY = Path(os.environ.get("VUZE_FLASHVSR_PLUS_PYTHON", str(PLUS_REPO / ".venv" / "Scripts" / "python.exe")))
 WORKER = Path(__file__).with_name("fvsr_worker.py")
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -49,7 +55,7 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 # lens resolution, so 4x would be thrown away).
 PRESETS = {
     "flashvsr-plus-x2": {"label": "FlashVSR+ turbo · 2x", "backend": "flashvsr-plus", "mode": "turbo", "scale": 2,
-                         "cost": 0.85},
+                         "cost": 0.72},
     "flashvsr-x2": {"label": "FlashVSR v1.1 · 2x", "model": "FlashVSR-v1.1", "mode": "tiny", "scale": 2,
                     "cost": 1.2},
     "flashvsr-x4": {"label": "FlashVSR v1.1 · 4x→2x (most detail, ~4x slower)", "model": "FlashVSR-v1.1",
@@ -145,7 +151,8 @@ class FlashVSRSource:
         self.width, self.height = width, height
         self.tiles = [sorted(t) for t in tiles]                       # per stream: [(r, c), ...]
         st = os.stat(video)
-        key = f"{os.path.abspath(video)}|{st.st_size}|{start:.4f}|{frames}|{preset}|v1"
+        layout = "v2-stream" if self.p.get("backend") == "flashvsr-plus" else "v1"
+        key = f"{os.path.abspath(video)}|{st.st_size}|{start:.4f}|{frames}|{preset}|{layout}"
         self.dir = CACHE / hashlib.sha1(key.encode()).hexdigest()[:16]
         self.chunk = 77
         self.readers: dict[tuple[int, int, int], _TileReader] = {}
@@ -155,7 +162,7 @@ class FlashVSRSource:
         return sum(len(t) for t in self.tiles)
 
     def eta_seconds(self) -> float:
-        warm = 1 + 24 / self.chunk
+        warm = 1.0 if self.p.get("backend") == "flashvsr-plus" else 1 + 24 / self.chunk   # plus streams
         return self.frames * warm * self.n_tiles() * self.p["cost"] + 20 * len([t for t in self.tiles if t])
 
     # ---- pre-pass ------------------------------------------------------------------------------
@@ -174,7 +181,8 @@ class FlashVSRSource:
                 head = [str(py), str(WORKER), "--comfy", str(COMFY), "--model", self.p["model"]]
             cmd = head + ["--mode", self.p["mode"], "--ffmpeg", tool("ffmpeg"), "--video", self.video, "--stream", str(s),
                    "--tiles", ",".join(f"{r}{c}" for r, c in tl), "--start", f"{self.start:.6f}",
-                   "--frames", str(self.frames), "--fps", self.fps, "--width", str(self.width),
+                   "--frames", str(self.frames), "--fps", self.fps, "--codec", video_info(self.video).get("codec") or "h264",
+                   "--width", str(self.width),
                    "--height", str(self.height), "--scale", str(self.p["scale"]), "--out-scale", str(self.SCALE),
                    "--chunk", str(self.chunk), "--out", str(self.dir / f"s{s}")]
             env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
@@ -187,6 +195,8 @@ class FlashVSRSource:
                     if cancel is not None and cancel.is_set():
                         proc.kill()
                         raise InterruptedError()
+                    if line.startswith("model loaded"):
+                        log.info("FlashVSR worker: %s", line.strip())
                     if line.startswith("PROGRESS"):
                         parts = line.split()
                         done, tot = int(parts[1]), int(parts[2])
@@ -212,10 +222,25 @@ class FlashVSRSource:
     def open(self, skip: int = 0):
         n_chunks = (self.frames + self.chunk - 1) // self.chunk
         w, h = TILE_W * self.SCALE, TILE_H * self.SCALE
+        self.layout = {}
         for s, tl in enumerate(self.tiles):
             for r, c in tl:
-                files = [self.dir / f"s{s}" / f"t{r}{c}_{k:04d}.mkv" for k in range(n_chunks)]
-                self.readers[(s, r, c)] = _TileReader([f for f in files if f.exists()], w, h)
+                meta = self.dir / f"s{s}" / f"t{r}{c}.json"
+                if meta.exists():                     # FlashVSR+: spatial parts, blended here
+                    m = json.loads(meta.read_text())
+                    parts = [(y0, y1, x0, x1) for y0, y1 in m["ys"] for x0, x1 in m["xs"]]
+                    wy, wx = _ramps(m["H"], m["ys"]), _ramps(m["W"], m["xs"])
+                    lay = []
+                    for j, (y0, y1, x0, x1) in enumerate(parts):
+                        vh, vw = min(y1, m["H"]) - y0, min(x1, m["W"]) - x0
+                        files = [self.dir / f"s{s}" / f"t{r}{c}p{j}_{k:04d}.mkv" for k in range(n_chunks)]
+                        self.readers[(s, r, c, j)] = _TileReader([f for f in files if f.exists()], vw, vh)
+                        wt = wy[m["ys"].index([y0, y1])][y0:y0 + vh, None] * wx[m["xs"].index([x0, x1])][None, x0:x0 + vw]
+                        lay.append((j, y0, x0, vh, vw, wt))
+                    self.layout[(s, r, c)] = lay
+                else:
+                    files = [self.dir / f"s{s}" / f"t{r}{c}_{k:04d}.mkv" for k in range(n_chunks)]
+                    self.readers[(s, r, c)] = _TileReader([f for f in files if f.exists()], w, h)
         for _ in range(skip):
             for rd in self.readers.values():
                 rd.read()
@@ -224,6 +249,24 @@ class FlashVSRSource:
         for rd in self.readers.values():
             rd.close()
         self.readers = {}
+
+    def _sr_tile(self, s: int, r: int, c: int) -> torch.Tensor | None:
+        """Next SR frame of one lens tile, (3, H, W) 0..1 on the GPU (parts blended)."""
+        lay = self.layout.get((s, r, c))
+        if lay is None:
+            b = self.readers[(s, r, c)].read()
+            if b is None:
+                return None
+            sr = torch.frombuffer(bytearray(b), dtype=torch.uint8).to(DEV).view(TILE_H * self.SCALE, TILE_W * self.SCALE, 3)
+            return sr.permute(2, 0, 1).float() / 255
+        out = torch.zeros((3, TILE_H * self.SCALE, TILE_W * self.SCALE), device=DEV)
+        for j, y0, x0, vh, vw, wt in lay:
+            b = self.readers[(s, r, c, j)].read()
+            if b is None:
+                return None
+            part = torch.frombuffer(bytearray(b), dtype=torch.uint8).to(DEV).view(vh, vw, 3).permute(2, 0, 1).float()
+            out[:, y0:y0 + vh, x0:x0 + vw] += part * (wt / 255)
+        return out
 
     @torch.no_grad()
     def detail(self, raw_streams: list[torch.Tensor]) -> list[torch.Tensor]:
@@ -234,11 +277,9 @@ class FlashVSRSource:
         for si, stream in enumerate(raw_streams):
             grid = torch.zeros((3, 2 * TILE_H * s_, 2 * TILE_W * s_), device=DEV)
             for r, c in self.tiles[si] if si < len(self.tiles) else []:
-                b = self.readers[(si, r, c)].read()
-                if b is None:
+                sr = self._sr_tile(si, r, c)
+                if sr is None:
                     continue
-                sr = torch.frombuffer(bytearray(b), dtype=torch.uint8).to(DEV).view(TILE_H * s_, TILE_W * s_, 3)
-                sr = sr.permute(2, 0, 1).float() / 255
                 src = stream[:, r * TILE_H:(r + 1) * TILE_H, c * TILE_W:(c + 1) * TILE_W][None]
                 base = F.interpolate(src, scale_factor=s_, mode="bicubic", align_corners=False)[0]
                 d = (sr - base)[None]
@@ -249,6 +290,21 @@ class FlashVSRSource:
                 grid[:, r * TILE_H * s_:(r + 1) * TILE_H * s_, c * TILE_W * s_:(c + 1) * TILE_W * s_] = (d - low)[0]
             out.append(grid)
         return out
+
+
+def _ramps(L: int, spans: list) -> list[torch.Tensor]:
+    """Per-window 1-D blend weights (linear over the inner overlaps) that sum to 1 at every position."""
+    pos = torch.arange(L, device=DEV, dtype=torch.float32) + 0.5
+    ws = []
+    for i, (s, e) in enumerate(spans):
+        w = torch.ones(L, device=DEV)
+        if i > 0:
+            w = torch.minimum(w, ((pos - s) / max(spans[i - 1][1] - s, 1)).clamp(0, 1))
+        if i < len(spans) - 1:
+            w = torch.minimum(w, ((e - pos) / max(e - spans[i + 1][0], 1)).clamp(0, 1))
+        ws.append(w.clamp_min(1e-6) * ((pos > s) & (pos < e)))
+    tot = torch.stack(ws).sum(0)
+    return [w / tot for w in ws]
 
 
 def used_tiles(rig, cams: set[int]) -> list[set]:

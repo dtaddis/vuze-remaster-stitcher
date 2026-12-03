@@ -1,7 +1,7 @@
 [project]
 name = "vuze-remaster"
 version = "0.1.0"
-description = "Add your description here"
+description = "Re-stitch and remaster Vuze and Vuze+ 3D 360 footage (depth-based ODS stitching, video super-resolution) with a web editor"
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.165.0",
