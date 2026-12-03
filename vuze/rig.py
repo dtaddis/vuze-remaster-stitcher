@@ -117,6 +117,16 @@ def load_rig(yml: str | Path, layout: dict[int, tuple[int, int, int]] | None = N
             k = _seq(n.getNode("DistortionCoeffs"))
             poly = np.zeros(11); poly[0] = 1.0; poly[2:10:2] = k[:4]
             C = -R.T @ n.getNode("t").mat().ravel()
+        elif n.getNode("VERSION").empty():
+            # 2018-19 Vuze Studio format: has CamCenter, but its DistortionCoeffs_0..9 are the VERSION 3
+            # series shifted by one (the leading 1 of theta is implicit). It also has the k1..k4 vector.
+            k = _seq(n.getNode("DistortionCoeffs")) if not n.getNode("DistortionCoeffs").empty() else np.zeros(0)
+            poly = np.zeros(11); poly[0] = 1.0
+            if len(k) >= 4 and np.any(k[:4]):
+                poly[2:10:2] = k[:4]
+            else:
+                poly[1:11] = [n.getNode(f"DistortionCoeffs_{j}").real() for j in range(10)]
+            C = n.getNode("CamCenter").mat().ravel()
         else:
             poly = np.array([n.getNode(f"DistortionCoeffs_{j}").real() for j in range(11)])
             C = n.getNode("CamCenter").mat().ravel()

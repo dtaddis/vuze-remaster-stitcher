@@ -55,22 +55,29 @@ function pause() {
 function play() {
   if (P.frameMode) { P.playing = true; $("#play").textContent = "❚❚"; requestFrame(); } else video.play();
 }
-async function requestFrame() {
+// Frame-by-frame view: one request in flight; the newest wanted time wins. A request may first come back
+// with the nearest keyframe (X-Exact: 0: the exact frame needs the decoders reopened, ~0.2-1 s), which is
+// shown at once and followed by the exact frame.
+async function requestFrame(exact = false) {
   if (!S.clip) return;
   if (P.loading) { P.want = P.t; return; }
   P.loading = true;
   const cid = S.clip.id, t = P.t;
+  let approx = false;
   try {
-    const r = await fetch(`/api/clips/${cid}/frame.jpg?t=${t.toFixed(4)}`);
+    const r = await fetch(`/api/clips/${cid}/frame.jpg?t=${t.toFixed(4)}${exact ? "" : "&quick=1"}`);
     if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
+    approx = r.headers.get("X-Exact") === "0";
     const bmp = await createImageBitmap(await r.blob());
     if (S.clip && S.clip.id === cid && P.frameMode) { pano.upload(bmp); out.upload(bmp); S.dirty = true; }
     bmp.close();
   } catch (e) { console.error(e); P.playing = false; $("#play").textContent = "▶"; }
   P.loading = false;
-  if (!P.frameMode || !S.clip || S.clip.id !== cid) return;
-  if (P.want != null && P.want !== t) { P.want = null; requestFrame(); return; }
+  if (!P.frameMode || !S.clip) return;
+  // another clip was opened while this one loaded: its first frame was asked for meanwhile
+  if (S.clip.id !== cid || (P.want != null && P.want !== t)) { P.want = null; requestFrame(); return; }
   P.want = null;
+  if (approx) { requestFrame(true); return; }
   if (P.playing) {
     const b = S.settings.end ?? dur();
     if (P.t + 1 / S.fps >= b) { pause(); return; }
@@ -492,6 +499,8 @@ async function openClip(id) {
   video.removeAttribute("src"); video.load();
   pano.hasFrame = false;
   showPanoMsg(""); showBanner(null);
+  // tells the server to drop other clips' queued preview builds and to index this clip's keyframes
+  api("POST", `/api/clips/${id}/open`).catch(() => {});
   if (c.has_proxy) { loadProxy(); return; }
   // frame by frame straight away; the preview video is built in the background when it is quick,
   // otherwise on request (with an estimate of how long it takes)

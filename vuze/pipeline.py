@@ -534,6 +534,16 @@ class FramePreview:
                 r.close()
         self.readers = None
 
+    def _near(self, clip_video: str, idx: int) -> bool:
+        """The open decoders reach frame idx by decoding forward (NVDEC: a few ms a frame)."""
+        return self.key == clip_video and self.readers is not None and self.next_idx <= idx <= self.next_idx + 45
+
+    def cheap(self, clip_video: str, t: float) -> bool:
+        """frame() would answer quickly: no other request is decoding and no reopen (~0.2-1 s) is needed."""
+        if self.lock.locked() or self.key != clip_video:
+            return False
+        return self._near(clip_video, int(round(t * self.fps)))
+
     @torch.no_grad()
     def frame(self, clip_video: str, calib: str, t: float) -> torch.Tensor:
         """(3, W, W) RGB float on the GPU: 360 over-under, left eye on top."""
@@ -543,11 +553,13 @@ class FramePreview:
             fps = info["fps"]
             fw, fh = info["width"] // 2, info["height"] // 2
             idx = int(round(max(0.0, min(t, info["duration"] - 1.5 / fps)) * fps))
-            if self.key != clip_video or self.readers is None or not (self.next_idx <= idx <= self.next_idx + 45):
+            self.fps = fps
+            if not self._near(clip_video, idx):
                 self._close()
                 ts = idx / fps
                 self.readers = [StreamReader(clip_video, i, fw, fh, ts, None, prefetch=3,
-                                             resize=(fw, fh), codec=info["codec"]) for i in range(2)]
+                                             resize=(fw, fh), codec=info["codec"], quick_start=True)
+                                for i in range(2)]
                 self.key, self.next_idx = clip_video, idx
             bufs = None
             while self.next_idx <= idx:
@@ -564,3 +576,89 @@ class FramePreview:
                 streams = [nv12_to_rgb(torch.frombuffer(b, dtype=torch.uint8).to(DEV), fw, fh) for b in bufs]
                 L, R = self.stitcher(streams)
                 return torch.cat([L, R], 1)
+
+
+class KeyframeIndex:
+    """Every keyframe of a clip (each 0.5 s on Vuze cameras), basic-stitched at 1024 px and kept as JPEG.
+    Built in the background when the editor opens a clip, in one pass that decodes only the keyframes:
+    opening a Vuze file and seeking costs 0.2-1 s, so a timeline click shows the nearest keyframe at once
+    and the exact frame follows."""
+    WIDTH = 1024
+
+    def __init__(self, clip_video: str, calib: str):
+        self.clip_video, self.calib = clip_video, calib
+        self.times: list[float] = []
+        self.jpegs: list[bytes] = []
+        self.lock = threading.Lock()
+        self.done = False
+        self.error: str | None = None
+        self._stop = threading.Event()
+        self._procs: list = []
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def stop(self):
+        self._stop.set()
+        for p in self._procs:
+            if p.poll() is None:
+                p.kill()
+
+    def nearest(self, t: float) -> tuple[bytes, float] | None:
+        with self.lock:
+            if not self.times:
+                return None
+            import bisect
+            i = bisect.bisect_left(self.times, t)
+            cands = [j for j in (i - 1, i) if 0 <= j < len(self.times)]
+            j = min(cands, key=lambda j: abs(self.times[j] - t))
+            if not self.done and i >= len(self.times) and t - self.times[j] > 1.0:
+                return None                     # not decoded that far yet
+            return self.jpegs[j], self.times[j]
+
+    def _run(self):
+        import subprocess
+        import cv2
+        from .ffmpeg import tool
+        try:
+            info = video_info(self.clip_video)
+            w, h = info["width"] // 4 // 2 * 2, info["height"] // 4 // 2 * 2
+            nbytes = w * h * 3 // 2
+            procs, stamps = [], []
+            for i in range(2):
+                p = subprocess.Popen(
+                    [tool("ffmpeg"), "-v", "info", "-nostdin", "-probesize", "100000", "-analyzeduration", "0",
+                     "-skip_frame", "nokey", "-i", self.clip_video, "-map", f"0:v:{i}",
+                     "-vf", f"showinfo,scale={w}:{h}:flags=fast_bilinear", "-fps_mode", "passthrough",
+                     "-f", "rawvideo", "-pix_fmt", "nv12", "-"],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                q: queue.Queue = queue.Queue()
+
+                def times(p=p, q=q):                       # showinfo logs each frame's timestamp
+                    for line in p.stderr:
+                        m = re.search(rb"pts_time:\s*([-0-9.]+)", line)
+                        if m:
+                            q.put(float(m.group(1)))
+                    q.put(None)
+                threading.Thread(target=times, daemon=True).start()
+                procs.append(p)
+                stamps.append(q)
+            self._procs = procs
+            st = make_stitcher(load_rig(self.calib, LAYOUT), RenderSettings(mode="360", eye_width=self.WIDTH, stitch="basic"))
+            while not self._stop.is_set():
+                bufs = [p.stdout.read(nbytes) for p in procs]
+                if any(len(b) < nbytes for b in bufs):
+                    break
+                ts = [q.get(timeout=30) for q in stamps]
+                if any(x is None for x in ts):
+                    break
+                with torch.no_grad(), GPU_LOCK:
+                    L, R = st([nv12_to_rgb(torch.frombuffer(b, dtype=torch.uint8).to(DEV), w, h) for b in bufs])
+                    img = (torch.cat([L, R], 1).clamp(0, 1).permute(1, 2, 0) * 255 + 0.5).byte().cpu().numpy()
+                ok, jpg = cv2.imencode(".jpg", img[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 80])
+                with self.lock:
+                    self.times.append(ts[0])
+                    self.jpegs.append(jpg.tobytes())
+        except Exception as e:  # noqa: BLE001 - only a preview aid; the exact frame path still works
+            self.error = str(e)
+        finally:
+            self.stop()
+            self.done = True

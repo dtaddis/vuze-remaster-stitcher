@@ -20,7 +20,8 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from vuze.ffmpeg import video_info
-from vuze.pipeline import (REFINED_DIR, Cancelled, Clip, FramePreview, RenderSettings, find_clips, output_name,
+from vuze.pipeline import (REFINED_DIR, Cancelled, Clip, FramePreview, KeyframeIndex, RenderSettings, find_clips,
+                           output_name,
                            proxy_settings, render, resolve_calib, still)
 from vuze import flashvsr
 from vuze.sr import available_models
@@ -170,6 +171,13 @@ class Jobs:
         self.queues["proxy" if kind == "proxy" else "render"].put((jid, clip, settings, out))
         return job
 
+    def drop_proxies(self, keep_clip: str):
+        """Abandon preview-video builds for other clips: they were queued as the user browsed, and would
+        otherwise run one after another ahead of (and alongside) the clip being looked at now."""
+        for jid, j in self.jobs.items():
+            if j["kind"] == "proxy" and j["clip_id"] != keep_clip and j["status"] in ("queued", "running"):
+                self.cancel(jid)
+
     def cancel(self, jid: str):
         if jid in self.cancels:
             self.cancels[jid].set()
@@ -291,23 +299,63 @@ def make_proxy(cid: str):
 
 
 frame_preview = FramePreview()
+keyframes: dict[str, KeyframeIndex] = {}           # clip id -> index, the few most recently opened clips
+_kf_lock = threading.Lock()
+
+
+@app.post("/api/clips/{cid}/open")
+def open_clip(cid: str):
+    """The editor switched to this clip: drop other clips' queued preview builds and, if it has no preview
+    video, index its keyframes so timeline clicks can show something at once."""
+    c = lib.get(cid)
+    jobs.drop_proxies(cid)
+    if c.calib is None or proxy_path(cid).exists():
+        return {"ok": True}
+    calib = preview_calib(c)
+    with _kf_lock:
+        for k in [k for k, v in keyframes.items() if k != cid and not v.done]:
+            keyframes[k].stop()                   # don't let an old clip's index compete for the disk
+        cur = keyframes.get(cid)
+        if cur is None or cur.calib != calib or (cur.done and cur.error):
+            if cur:
+                cur.stop()
+            keyframes[cid] = KeyframeIndex(c.video, calib)
+        else:
+            keyframes[cid] = keyframes.pop(cid)   # most recent last
+        while len(keyframes) > 4:
+            keyframes.pop(next(iter(keyframes))).stop()
+    return {"ok": True}
 
 
 @app.get("/api/clips/{cid}/frame.jpg")
-def get_frame(cid: str, t: float = 0.0):
-    """One basic-stitched 360 over-under frame (left eye on top) for viewing clips without a preview video."""
+def get_frame(cid: str, t: float = 0.0, quick: bool = False):
+    """One basic-stitched 360 over-under frame (left eye on top) for viewing clips without a preview video.
+    quick: if the exact frame would take a while (a seek reopens the decoders), answer at once with the
+    nearest keyframe instead, marked X-Exact: 0, so the editor shows it and then asks for the exact one."""
     import cv2
     from fastapi.responses import Response
     c = lib.get(cid)
     if c.calib is None:
         raise HTTPException(400, "no calibration file for this clip")
+    if quick and not frame_preview.cheap(c.video, t):
+        kf = keyframes.get(cid)
+        hit = kf.nearest(t) if kf and kf.calib == preview_calib(c) else None
+        if hit:
+            jpg, kt = hit
+            exact = abs(kt - t) < 0.5 / max(1.0, float(lib_fps(c)))
+            return Response(jpg, media_type="image/jpeg",
+                            headers={"Cache-Control": "no-store", "X-Exact": "1" if exact else "0"})
     try:
         f = frame_preview.frame(c.video, preview_calib(c), t)
     except ValueError as e:
         raise HTTPException(416, str(e))
     img = (f.clamp(0, 1).permute(1, 2, 0) * 255 + 0.5).byte().cpu().numpy()[..., ::-1]
     ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 88])
-    return Response(buf.tobytes(), media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+    return Response(buf.tobytes(), media_type="image/jpeg", headers={"Cache-Control": "no-store", "X-Exact": "1"})
+
+
+def lib_fps(c: Clip) -> float:
+    return video_info(c.video)["fps"]
 
 
 @app.post("/api/clips/{cid}/calibrate")

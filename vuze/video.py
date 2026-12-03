@@ -16,11 +16,14 @@ class StreamReader:
 
     def __init__(self, path: str | Path, stream: int, width: int, height: int,
                  start: float = 0.0, duration: float | None = None, hwaccel: bool = True, prefetch: int = 6,
-                 resize: tuple[int, int] | None = None, codec: str | None = None):
+                 resize: tuple[int, int] | None = None, codec: str | None = None, quick_start: bool = False):
         """resize=(w, h) with the stream's codec name: scale inside the NVDEC decoder (cheap previews);
-        width/height are then the output size."""
+        width/height are then the output size. quick_start: first frame as soon as possible (seeking in
+        the editor) with a minimal probe (the MP4 index has all it needs; saves ~65 ms)."""
         self.frame_bytes = width * height * 3 // 2
         cmd = [tool("ffmpeg"), "-v", "error", "-nostdin"]
+        if quick_start:
+            cmd += ["-probesize", "100000", "-analyzeduration", "0"]
         if resize and codec:
             cmd += ["-c:v", f"{codec}_cuvid", "-resize", f"{resize[0]}x{resize[1]}"]
         elif hwaccel:
