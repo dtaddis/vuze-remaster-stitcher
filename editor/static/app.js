@@ -122,8 +122,9 @@ function syncInspector() {
 function estimateSpeed(st) {
   const px = (st.mode === "180" ? 2 * st.eye_width * st.eye_width : st.eye_width * st.eye_width) / 29.5e6;
   if (st.stitch !== "hq") return { fps: Math.min(37, 18 / Math.max(px, 0.05)) };
-  // measured at VR180 3840/eye (px = 1): 3.2 s/frame, 6.3 s/frame with Real-ESRGAN 2x
-  const spf = 1.2 + 1.1 * px + (st.flow_refine ? 0.9 * px : 0) + (st.sr_model ? 2.6 + 0.5 * px : 0);
+  // measured at VR180 3840/eye (px = 1): ~3.7 s/frame, ~7 s/frame with Real-ESRGAN 2x
+  // (includes ~0.5 s for the motion-compensated temporal filter of the 8 lens views)
+  const spf = 1.7 + 1.1 * px + (st.flow_refine ? 0.9 * px : 0) + (st.sr_model ? 2.8 + 0.5 * px : 0);
   return { fps: 1 / spf };
 }
 function fmtDuration(s) {
