@@ -40,10 +40,49 @@ video.addEventListener("loadeddata", () => { pano.upload(video); out.upload(vide
 video.addEventListener("play", () => $("#play").textContent = "❚❚");
 video.addEventListener("pause", () => $("#play").textContent = "▶");
 
+// Without a preview video the clip is shown frame by frame: the server stitches each requested frame
+// (basic stitch, ~1 s after a jump, ~40 ms per step forward), so scrubbing, stepping and slow playback work.
+const P = { frameMode: false, t: 0, playing: false, loading: false, want: null };
+const curTime = () => (P.frameMode ? P.t : video.currentTime);
+const isPaused = () => (P.frameMode ? !P.playing : video.paused);
+function seek(t) {
+  t = clamp(t, 0, Math.max(0, dur() - 1 / S.fps));
+  if (P.frameMode) { P.t = t; requestFrame(); } else video.currentTime = t;
+}
+function pause() {
+  if (P.frameMode) { P.playing = false; $("#play").textContent = "▶"; } else video.pause();
+}
+function play() {
+  if (P.frameMode) { P.playing = true; $("#play").textContent = "❚❚"; requestFrame(); } else video.play();
+}
+async function requestFrame() {
+  if (!S.clip) return;
+  if (P.loading) { P.want = P.t; return; }
+  P.loading = true;
+  const cid = S.clip.id, t = P.t;
+  try {
+    const r = await fetch(`/api/clips/${cid}/frame.jpg?t=${t.toFixed(4)}`);
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
+    const bmp = await createImageBitmap(await r.blob());
+    if (S.clip && S.clip.id === cid && P.frameMode) { pano.upload(bmp); out.upload(bmp); S.dirty = true; }
+    bmp.close();
+  } catch (e) { console.error(e); P.playing = false; $("#play").textContent = "▶"; }
+  P.loading = false;
+  if (!P.frameMode || !S.clip || S.clip.id !== cid) return;
+  if (P.want != null && P.want !== t) { P.want = null; requestFrame(); return; }
+  P.want = null;
+  if (P.playing) {
+    const b = S.settings.end ?? dur();
+    if (P.t + 1 / S.fps >= b) { pause(); return; }
+    P.t = Math.round((P.t + 1 / S.fps) * S.fps) / S.fps;
+    requestFrame();
+  }
+}
+
 function frameLoop() {
   if (!video.requestVideoFrameCallback && !video.paused && video.readyState >= 2) { pano.upload(video); out.upload(video); S.dirty = true; }
   // stop at the out point while playing
-  if (S.settings && !video.paused && S.settings.end != null && video.currentTime >= S.settings.end) {
+  if (S.settings && !P.frameMode && !video.paused && S.settings.end != null && video.currentTime >= S.settings.end) {
     video.pause(); video.currentTime = S.settings.end;
   }
   updatePlayhead();
@@ -112,9 +151,15 @@ function syncInspector() {
   const est = estimateSpeed(st), nfr = b != null ? (b - a) * S.fps : null;
   $("#speedLbl").textContent = est.fps >= 1 ? `${est.fps.toFixed(0)} fps` :
     `${(1 / est.fps).toFixed(1)} s/frame` + (nfr ? ` · ~${fmtDuration(nfr / est.fps)} for this range` : "");
-  $("#inLbl").textContent = a > 0 ? fmtTime(a) : "start";
-  $("#outLbl").textContent = st.end != null ? fmtTime(st.end) : "end";
-  $("#lenLbl").textContent = b != null ? fmtTime(b - a) : "–";
+  if (document.activeElement !== $("#inTime")) $("#inTime").value = a > 0 ? fmtTime(a) : "";
+  if (document.activeElement !== $("#outTime")) $("#outTime").value = st.end != null ? fmtTime(st.end) : "";
+  $("#lenLbl").textContent = b != null ? fmtTime(b - a) + (a > 0 || st.end != null ? ` of ${fmtTime(dur)}` : "") : "–";
+  $("#calibRefine").value = st.calib_refine || "auto";
+  if (S.clip) {
+    const borrowed = S.clip.calib_source !== "own", refine = (st.calib_refine || "auto");
+    $("#calibSrc").textContent = `${S.clip.camera} · ` + (borrowed ? "borrowed calibration" : "own calibration") +
+      (S.clip.calib_refined ? " · refined ✓" : (refine === "on" || (refine === "auto" && borrowed)) ? " · refines before render" : "");
+  }
   updateTrack();
 }
 
@@ -124,7 +169,13 @@ function estimateSpeed(st) {
   if (st.stitch !== "hq") return { fps: Math.min(37, 18 / Math.max(px, 0.05)) };
   // measured at VR180 3840/eye (px = 1): ~3.7 s/frame, ~7 s/frame with Real-ESRGAN 2x
   // (includes ~0.5 s for the motion-compensated temporal filter of the 8 lens views)
-  const spf = 1.7 + 1.1 * px + (st.flow_refine ? 0.9 * px : 0) + (st.sr_model ? 2.8 + 0.5 * px : 0);
+  const m = (S.models || []).find(m => m.id === st.sr_model);
+  let sr = 0;
+  if (m && m.video) {
+    // FlashVSR pre-pass: per lens the view uses (~5 for VR180, 8 for 360) per frame, +30% for chunk warm-up
+    sr = m.cost * (st.mode === "180" ? 5 : 8) * 1.3 + 0.3 + 0.3 * px;
+  } else if (st.sr_model) sr = 2.8 + 0.5 * px;
+  const spf = 1.7 + 1.1 * px + (st.flow_refine ? 0.9 * px : 0) + sr;
   return { fps: 1 / spf };
 }
 function fmtDuration(s) {
@@ -156,6 +207,20 @@ $("#srModel").addEventListener("change", e => setSetting({ sr_model: e.target.va
 $("#srStrength").addEventListener("input", e => setSetting({ sr_strength: parseFloat(e.target.value) }));
 $("#ipd").addEventListener("input", e => setSetting({ ipd_mm: parseFloat(e.target.value) }));
 $("#flowRefine").addEventListener("change", e => setSetting({ flow_refine: e.target.checked }));
+$("#calibRefine").addEventListener("change", e => setSetting({ calib_refine: e.target.value }));
+$("#calibBtn").addEventListener("click", async () => {
+  if (!S.clip) return;
+  const b = $("#calibBtn"), cid = S.clip.id; b.disabled = true; b.textContent = "Calibrating…";
+  try {
+    const r = await api("POST", `/api/clips/${cid}/calibrate`);
+    if (S.clip.id === cid) { S.clip.calib_refined = true; syncInspector(); }
+    const st = r.stats || {};
+    alert(`Calibration refined from ${st.matches_used} lens-overlap matches: ` +
+      `median misalignment ${(st.before_median_inliers_px ?? 0).toFixed(2)} px → ${(st.after_median_px ?? 0).toFixed(2)} px.`);
+    if (P.frameMode) requestFrame();
+  } catch (e) { alert(e.message); }
+  finally { b.disabled = false; b.textContent = "Calibrate now"; }
+});
 
 // ------------------------------------------------------------------------------------------
 // full-quality still at the playhead: A = current settings, B = basic stitch
@@ -164,7 +229,12 @@ const still = { t: 0, which: "a", eye: "both", imgs: {}, busy: {}, info: {} };
 async function loadModels() {
   try {
     const ms = await api("GET", "/api/models");
-    $("#srModel").innerHTML = `<option value="">Off</option>` + ms.map(m => `<option value="${m.id}">${m.label}</option>`).join("");
+    S.models = ms;
+    const grp = (video, label) => {
+      const xs = ms.filter(m => !!m.video === video);
+      return xs.length ? `<optgroup label="${label}">` + xs.map(m => `<option value="${m.id}">${esc(m.label)}</option>`).join("") + `</optgroup>` : "";
+    };
+    $("#srModel").innerHTML = `<option value="">Off</option>` + grp(true, "Video SR (uses neighbouring frames)") + grp(false, "Single-frame");
   } catch (e) { console.error(e); }
   syncInspector();
 }
@@ -186,7 +256,10 @@ async function fetchStill(which) {
 }
 function drawStill() {
   const img = still.imgs[still.which], info = still.info[still.which], cv = $("#stillCanvas");
-  $("#stillMsg").textContent = still.busy[still.which] ? "Rendering full-quality frame… (the first one also loads the models)"
+  const vsr = (S.models || []).some(m => m.video && m.id === S.settings.sr_model) && still.which === "a";
+  $("#stillMsg").textContent = still.busy[still.which] ? (vsr
+      ? "Rendering full-quality frame… FlashVSR runs over the preceding frames first (about 1–3 min)"
+      : "Rendering full-quality frame… (the first one also loads the models)")
     : info && info.error ? `Failed: ${info.error}` : "";
   if (!img) { cv.width = cv.height = 0; $("#stillInfo").textContent = ""; return; }
   const is180 = info.mode === "180", W = img.naturalWidth, H = img.naturalHeight;
@@ -201,8 +274,8 @@ function drawStill() {
 }
 function openStill() {
   if (!S.clip || !S.settings) return;
-  video.pause();
-  Object.assign(still, { t: video.currentTime, imgs: {}, busy: {}, info: {}, which: "a" });
+  pause();
+  Object.assign(still, { t: curTime(), imgs: {}, busy: {}, info: {}, which: "a" });
   $("#stillWhich").querySelectorAll("button").forEach(b => b.classList.toggle("on", b.dataset.v === "a"));
   $("#stillTitle").textContent = `${S.clip.name} @ ${fmtTime(still.t)}`;
   $("#stillView").classList.add("fit");
@@ -298,8 +371,8 @@ $("#out").addEventListener("wheel", e => {
 const dur = () => (S.info ? S.info.duration : 0);
 function updatePlayhead() {
   if (!S.info) return;
-  $("#playhead").style.left = (video.currentTime / dur() * 100) + "%";
-  $("#timeNow").textContent = fmtTime(video.currentTime);
+  $("#playhead").style.left = (curTime() / dur() * 100) + "%";
+  $("#timeNow").textContent = fmtTime(curTime());
 }
 function updateTrack() {
   if (!S.info || !S.settings) return;
@@ -323,10 +396,10 @@ $("#track").addEventListener("pointermove", e => { if (trackDrag) trackMove(e); 
 $("#track").addEventListener("pointerup", () => trackDrag = null);
 function trackMove(e) {
   const t = snapFrame(trackTime(e)), st = S.settings;
-  if (trackDrag === "seek") { video.currentTime = t; return; }
+  if (trackDrag === "seek") { seek(t); return; }
   if (trackDrag === "in") setInOut(Math.min(t, (st.end ?? dur()) - 0.1), st.end);
   else setInOut(st.start, Math.max(t, (st.start || 0) + 0.1));
-  video.currentTime = t;
+  seek(t);
 }
 function setInOut(a, b) {
   a = clamp(a || 0, 0, dur());
@@ -336,14 +409,30 @@ function setInOut(a, b) {
 $("#play").addEventListener("click", togglePlay);
 function togglePlay() {
   if (!S.info) return;
-  if (video.paused) {
+  if (isPaused()) {
     const b = S.settings.end ?? dur();
-    if (video.currentTime >= b - 0.05 || video.currentTime < (S.settings.start || 0)) video.currentTime = S.settings.start || 0;
-    video.play();
-  } else video.pause();
+    if (curTime() >= b - 0.05 || curTime() < (S.settings.start || 0)) seek(S.settings.start || 0);
+    play();
+  } else pause();
 }
-$("#setIn").addEventListener("click", () => setInOut(snapFrame(video.currentTime), S.settings.end));
-$("#setOut").addEventListener("click", () => setInOut(S.settings.start, snapFrame(video.currentTime)));
+const setInHere = () => S.settings && setInOut(Math.min(snapFrame(curTime()), (S.settings.end ?? dur()) - 0.1), S.settings.end);
+const setOutHere = () => S.settings && setInOut(S.settings.start, Math.max(snapFrame(curTime()), (S.settings.start || 0) + 0.1));
+$("#setIn").addEventListener("click", setInHere); $("#setIn2").addEventListener("click", e => { e.preventDefault(); setInHere(); });
+$("#setOut").addEventListener("click", setOutHere); $("#setOut2").addEventListener("click", e => { e.preventDefault(); setOutHere(); });
+// typed trim points: m:ss.ff, h:mm:ss or seconds; empty = clip start/end
+function parseTime(v) {
+  v = v.trim(); if (!v) return null;
+  let t = 0; for (const p of v.split(":")) { const x = parseFloat(p); if (!isFinite(x)) return NaN; t = t * 60 + x; }
+  return t;
+}
+$("#inTime").addEventListener("change", e => {
+  const t = parseTime(e.target.value); if (Number.isNaN(t)) { syncInspector(); return; }
+  setInOut(Math.min(t ?? 0, (S.settings.end ?? dur()) - 0.1), S.settings.end); seek(S.settings.start || 0);
+});
+$("#outTime").addEventListener("change", e => {
+  const t = parseTime(e.target.value); if (Number.isNaN(t)) { syncInspector(); return; }
+  setInOut(S.settings.start, t == null ? null : Math.max(t, (S.settings.start || 0) + 0.1)); seek(S.settings.end ?? dur());
+});
 $("#clearIO").addEventListener("click", () => setInOut(0, null));
 $("#mute").addEventListener("click", () => { video.muted = !video.muted; $("#mute").textContent = video.muted ? "🔇" : "🔊"; });
 
@@ -351,13 +440,13 @@ document.addEventListener("keydown", e => {
   if (e.target.closest("input, textarea, select") || !S.settings || $("#stillDlg").open) return;
   const step = e.shiftKey ? 1 : 1 / S.fps;
   if (e.code === "Space") { e.preventDefault(); togglePlay(); }
-  else if (e.key === "ArrowRight") { video.pause(); video.currentTime = Math.min(dur(), video.currentTime + step); }
-  else if (e.key === "ArrowLeft") { video.pause(); video.currentTime = Math.max(0, video.currentTime - step); }
+  else if (e.key === "ArrowRight") { pause(); seek(curTime() + step); }
+  else if (e.key === "ArrowLeft") { pause(); seek(curTime() - step); }
   else if (e.key === "i" || e.key === "I") $("#setIn").click();
   else if (e.key === "o" || e.key === "O") $("#setOut").click();
   else if (e.key === "s" || e.key === "S") openStill();
-  else if (e.key === "[") video.currentTime = S.settings.start || 0;
-  else if (e.key === "]") video.currentTime = S.settings.end ?? dur();
+  else if (e.key === "[") seek(S.settings.start || 0);
+  else if (e.key === "]") seek(S.settings.end ?? dur());
 });
 
 // ------------------------------------------------------------------------------------------
@@ -379,8 +468,9 @@ function renderClipList() {
     html += `<div class="clip ${S.clip && S.clip.id === c.id ? "sel" : ""}" data-id="${c.id}">
       ${c.has_thumb ? `<img loading="lazy" src="/api/clips/${c.id}/thumb">` : `<div class="noimg"></div>`}
       <div class="meta"><div class="name">${esc(c.name)}</div>
-      <div class="sub">${c.has_proxy ? `<span class="badge ok">proxy ✓</span>` : `<span class="badge">no proxy</span>`}
-      ${c.calib ? "" : `<span class="badge" style="color:var(--err)">no calib</span>`}</div></div></div>`;
+      <div class="sub">${c.has_proxy ? `<span class="badge ok">preview ✓</span>` : ""}
+      ${c.camera === "Vuze+" ? `<span class="badge">Vuze+</span>` : ""}
+      ${!c.calib ? `<span class="badge" style="color:var(--err)">no calib</span>` : c.calib_source !== "own" ? `<span class="badge warn" title="This camera's calibration file was not found; another camera's is used and refined from the footage">borrowed calib</span>` : ""}</div></div></div>`;
   }
   $("#clipList").innerHTML = html;
 }
@@ -390,7 +480,7 @@ $("#rescan").addEventListener("click", () => loadClips(true));
 $("#clipList").addEventListener("click", e => { const el = e.target.closest(".clip"); if (el) openClip(el.dataset.id); });
 
 async function openClip(id) {
-  video.pause();
+  pause(); P.frameMode = false;
   const c = await api("GET", `/api/clips/${id}`);
   S.clip = c; S.info = c.info; S.settings = c.settings; S.fps = c.info.fps;
   S.look = { yaw: 0, pitch: 0, fov: 100 };
@@ -399,17 +489,29 @@ async function openClip(id) {
   renderClipList(); syncInspector();
   video.removeAttribute("src"); video.load();
   pano.hasFrame = false;
-  if (c.has_proxy) loadProxy();
-  else {
-    showPanoMsg(`Building preview proxy…<div class="bar"><div id="proxyBar"></div></div><small id="proxyMsg"></small>`);
-    try { await api("POST", `/api/clips/${id}/proxy`); } catch (e) { showPanoMsg(esc(e.message)); }
-    pollJobs();
-  }
+  showPanoMsg(""); showBanner(null);
+  if (c.has_proxy) { loadProxy(); return; }
+  // frame by frame straight away; the preview video is built in the background when it is quick,
+  // otherwise on request (with an estimate of how long it takes)
+  P.frameMode = true; P.t = S.settings.start || 0; requestFrame();
+  const running = (S.jobs || []).find(j => j.kind === "proxy" && j.clip_id === id && (j.status === "running" || j.status === "queued"));
+  if (running || c.proxy_eta < 45) buildProxy();
+  else showBanner(`Frame-by-frame view (server-stitched). <button class="ghost small" id="proxyBtn">Build preview video · ~${fmtDuration(c.proxy_eta)}</button> for smooth playback`);
 }
+async function buildProxy() {
+  if (!S.clip) return;
+  showBanner(`Building preview video… <div class="bar"><div id="proxyBar"></div></div><small id="proxyMsg"></small>`);
+  try { await api("POST", `/api/clips/${S.clip.id}/proxy`); } catch (e) { showBanner(esc(e.message)); }
+  pollJobs();
+}
+function showBanner(html) { const b = $("#panoBanner"); b.hidden = !html; b.innerHTML = html || ""; }
+$("#panoBanner").addEventListener("click", e => { if (e.target.id === "proxyBtn") buildProxy(); });
 function loadProxy() {
-  showPanoMsg("");
+  showPanoMsg(""); showBanner(null);
+  const t = P.frameMode ? P.t : (S.settings.start || 0), wasPlaying = P.frameMode && P.playing;
+  P.frameMode = false; P.playing = false;
   video.src = `/api/clips/${S.clip.id}/proxy.mp4?v=${Date.now()}`;
-  video.addEventListener("loadedmetadata", () => { video.currentTime = S.settings.start || 0; }, { once: true });
+  video.addEventListener("loadedmetadata", () => { video.currentTime = t; if (wasPlaying) video.play(); }, { once: true });
 }
 function showPanoMsg(html) { $("#panoMsg").innerHTML = html; }
 
@@ -437,7 +539,7 @@ async function pollJobs() {
         S.clip.has_proxy = true;
         const c = S.clips.find(c => c.id === S.clip.id); if (c) c.has_proxy = true;
         renderClipList(); loadProxy();
-      } else if (pj.status === "error") showPanoMsg(`Proxy failed: ${esc(pj.message)}`);
+      } else if (pj.status === "error") showBanner(`Preview video failed: ${esc(pj.message)}`);
       else if ($("#proxyBar")) { $("#proxyBar").style.width = (pj.progress * 100) + "%"; $("#proxyMsg").textContent = pj.message; }
     }
   }

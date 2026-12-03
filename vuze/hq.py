@@ -45,7 +45,12 @@ class HQStitcher:
         # (otherwise depth jitter looks like motion and switches the smoothing off): fixed-distance render
         self.motion_view = OdsRenderer(rig, opts.depth_width // 2, opts.depth_width // 4, ipd_mm=0.0)
         self.motion_range = torch.full((opts.depth_width // 4, opts.depth_width // 2), 3000.0, device=DEV)
-        self.up = get_upscaler(opts.sr_model) if opts.sr_model else None
+        from .flashvsr import is_flashvsr
+        # single-image upscalers run per frame here; video SR (FlashVSR) is computed by a pre-pass and
+        # attached by the caller as sr_source (FlashVSRSource)
+        self.up = get_upscaler(opts.sr_model) if opts.sr_model and not is_flashvsr(opts.sr_model) else None
+        self.sr_source = None
+        self._raw = None
         self.detail_ema = [TemporalEMA(alpha=opts.sr_temporal, down=8) for _ in range(2)] if opts.sr_temporal > 0 else None
         self.mcf = MotionCompensatedFilter(alpha=opts.temporal_denoise, detail_alpha=max(opts.sr_temporal, 0.0))             if opts.temporal_denoise > 0 else None
         self.n = 0
@@ -64,6 +69,9 @@ class HQStitcher:
 
     @torch.no_grad()
     def __call__(self, streams: list[torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
+        self._raw = streams
+        if self.sr_source is not None:              # read in step with the frames, exactly once per frame
+            self._src_detail = self.sr_source.detail(streams)
         if self.mcf is not None:                        # temporal state: run exactly once per frame
             try:
                 streams = self.mcf(streams)
@@ -91,7 +99,11 @@ class HQStitcher:
             rng = 1000.0 / inv.clamp(min=1e-3)
         self.last_range = rng
         detail = None
-        if self.up is not None:
+        if self.sr_source is not None:
+            detail = self._src_detail
+            if self.mcf is not None and o.sr_temporal > 0:
+                detail = [self.mcf.detail(i, d) for i, d in enumerate(detail)]
+        elif self.up is not None:
             detail = []
             # after the first frame, only upscale the lenses that actually feed this view (re-checked
             # with a full pass whenever colour is refitted, in case depth changes bring others in)

@@ -25,7 +25,7 @@ ap.add_argument("--crop", action="append", default=[], help="x,y,w,h in left-eye
 ap.add_argument("--out", default="work/hq/still")
 a = ap.parse_args()
 
-cal = next(Path(a.video).parent.glob("VUZ*.yml"))
+cal = next(p for p in Path(a.video).parent.glob("*.yml") if p.name[:3].upper() in ("VUZ", "VZP"))
 s = RenderSettings(mode=a.mode, eye_width=a.eye_width, yaw=a.yaw, pitch=a.pitch,
                    stitch="basic" if a.basic else "hq", sr_model=a.sr, flow_refine=not a.no_flow)
 L, R = still(a.video, str(cal), a.t, s)

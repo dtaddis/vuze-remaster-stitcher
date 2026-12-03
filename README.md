@@ -1,6 +1,6 @@
 # Vuze Remaster
 
-Re-stitches and remasters footage from the Vuze 3D 360 camera (8 lenses, 4 stereo pairs) into a 360 over-under or VR180 side-by-side equirect video. See [PLAN.md](PLAN.md) for the roadmap.
+Re-stitches and remasters footage from the Vuze and Vuze+ 3D 360 cameras (8 lenses, 4 stereo pairs) into a 360 over-under or VR180 side-by-side equirect video. See [PLAN.md](PLAN.md) for the roadmap.
 
 Requirements: Windows, an NVIDIA GPU, ffmpeg (looked up in `C:\Program Files\ffmpeg\bin`, `VUZE_FFMPEG_DIR` or `PATH`) and [uv](https://docs.astral.sh/uv/).
 
@@ -12,16 +12,21 @@ uv run python -m editor
 
 The editor opens at http://127.0.0.1:8180.
 
-- **Library** (left): Vuze clips found under the library folders (default `H:\Photos1`; change them with **Folders…**). A clip counts as Vuze footage if it has a `VUZ*.yml` calibration or the camera's `.CSV` log next to it. Opening a clip builds a 2048×2048 preview proxy once, which takes about 2 minutes for a 2-minute clip.
+- **Library** (left): Vuze and Vuze+ clips found under the library folders (default `H:\Photos1`; change them with **Folders…**). A clip counts as Vuze footage if it has a calibration file (`VUZ*.yml` / `VZP*.yml`) or the camera's `.CSV` log next to it.
+  - **Calibration:** a clip uses its camera's own calibration file, from its folder or (matched by the serial number in the CSV) from anywhere in the library. If that camera's file can't be found, another camera of the same model stands in (or the bundled nominal one, `vuze/calib/`), marked **borrowed calib**, and before rendering it is refined from the clip itself (see below).
+  - **Preview:** a clip opens straight away frame by frame: the server stitches each frame you seek to (~1 s after a jump, ~40 ms per step forward, so ← / → and slow playback work). For smooth playback, build a 2048×2048 preview video; the button shows an estimate (about 1/3 of the clip's length; short clips build automatically). Previews run in their own queue, so they don't wait behind renders.
 - **360° source** (top): the whole sphere. Click or drag to aim the VR180 window; the area outside it is dimmed. Grid lines are every 45°, and the brighter ones are the lens-pair axes, where stereo is best. In 360 mode, the red line marks the output's wrap-around seam.
 - **Output** (bottom): shows the output as it will be rendered. Drag to fine-tune the aim. The views are **Frame** (left eye), **Both eyes**, **Anaglyph** (red/cyan glasses) and **Headset** (perspective look-around; drag to look, scroll to zoom).
-- **Timeline**: drag the blue handles, or press **I** / **O** to set the in and out points.
+- **Trim**: drag the blue handles on the timeline, press **I** / **O** at the playhead, or type start / end times (`1:10.5` or seconds) in the **Trim** panel. Renders cover only the trimmed range.
   - **Space** plays and pauses.
   - **← / →** step one frame; hold Shift to step 1 s.
   - **[ ]** jump to the in / out point.
 - **Stitching**:
   - **Depth + flow** (default) estimates depth every frame and renders true omni-directional stereo, so the VR180 window can point anywhere. It also aligns lens seams with optical flow.
-  - **Upscale** runs a 2× super-resolution model on the 8 lens views before stitching. **Detail** sets how much of the invented detail is kept.
+  - **Upscale** super-resolves the lens views 2× before stitching. **Detail** sets how much of the added detail is kept.
+    - **FlashVSR** (default): a video super-resolution model (one-step diffusion) that uses the neighbouring frames, so it recovers real detail (hair, fabric, text) that single-frame models can't, and is more stable over time. It runs as a pre-pass over the trimmed range on the lenses the view uses, cached in `work/sr_cache/` (an interrupted render resumes it), so renders are slower: roughly +8 s/frame for VR180 at 2×. **4×→2×** gives the most detail at ~4× the cost. A full-quality still runs it over the 16 preceding frames (1–3 min).
+    - **Real-ESRGAN 2×**: single-frame, fast.
+  - **Calib.**: *Auto* refines the lens calibration from the footage only when it is borrowed; *Refine from footage* does it for any clip (on the test clips it cut the median lens-to-lens misalignment from ~1.3 px to ~0.25 px); **Calibrate now** runs it immediately (1–2 min, cached in `work/calib/`).
   - **IPD** sets the stereo strength.
   - **Basic (fast)** is the old real-time blend.
   - **Full-quality still at playhead** (**S**) renders the current frame with these settings. **Tab** flips between it and the basic stitch for A/B comparison; click to toggle between fit and 100%.
@@ -39,6 +44,8 @@ uv run python tools/render.py "H:\...\HET_0001\HET_0001.MP4" --mode 180 --eye-wi
 `--hq` selects the depth + flow stitch (`--no-flow`, `--ipd 64`). `--sr` names a model from `work/models/sr/` (`realesrgan-x2`, or the file name of any spandrel-compatible model), and `--sr-strength` scales its detail.
 
 Speed on an RTX 4090, VR180 at 3840 per eye: about 3.2 s/frame for `--hq` and 6.3 s/frame with `--sr`. The basic stitch runs in real time.
+
+FlashVSR runs in a separate Python environment that has it installed (by default the ComfyUI one of `D:\dtaddis\ai-remaster-pipeline`, with the `ComfyUI-FlashVSR_Ultra_Fast` node and `models/FlashVSR-v1.1`): set `VUZE_FLASHVSR_PYTHON` and `VUZE_FLASHVSR_COMFY` to point elsewhere.
 
 Tuning knobs for experiments (environment variables):
 - `VUZE_QK`: how strongly lens-edge quality beats ray proximity (default 3).

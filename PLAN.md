@@ -4,10 +4,10 @@
 
 | Item | Detail |
 |---|---|
-| Container | 2 × H.264 High, 3200×2176, 29.97 fps, ~60 Mbps each, 8-bit 4:2:0, plus 2 AAC tracks |
+| Container | 2 × H.264 High, 3200×2176, 29.97 fps, ~60 Mbps each, 8-bit 4:2:0, plus 2 AAC tracks (Vuze+: same streams, 2 PCM tracks) |
 | Tiles | Each stream holds 2×2 tiles of 1600×1088. Each tile is stored rotated; turning it 90° CCW gives the upright 1088×1600 image the calibration uses |
 | Tile → camera | stream 0: top row = cams 7 (L col) / 6 (R col), bottom = 5 / 4. stream 1: top = 3 / 2, bottom = 1 / 0. Found with `tools/probe_layout.py` |
-| Calibration `VUZ*.yml` | Per-camera Kannala–Brandt fisheye with f ≈ 545 px/rad and an image circle of about 190°. `R` maps camera to world (x right, y down, z forward). Lens centres sit on a 65 mm-radius square, ~60 mm apart within each pair |
+| Calibration `VUZ*.yml` | Per-camera Kannala–Brandt fisheye with f ≈ 545 px/rad and an image circle of about 190° (Vuze+ `VZP*.yml`: same format and tile layout, different lenses: f ≈ 524 px/rad, image circle radius ~815 px vs ~745, so the circle fills the tile height). `R` maps camera to world (x right, y down, z forward). Lens centres sit on a 65 mm-radius square, ~60 mm apart within each pair |
 | Pairs | (0,1) faces 0°, (2,3) faces −90°, (4,5) faces 180°, (6,7) faces +90°. **Odd cameras = left eye** (checked by measured parallax and by text not being mirrored) |
 | `HET_*.CSV` | Per frame: per-sensor AWB gains, ISO and shutter, plus IMU data (accelerometer, gyro, magnetometer) |
 
@@ -23,7 +23,7 @@ Our approach is **depth-based omnidirectional stereo (ODS) synthesis**:
 2. **Cross-pair depth.** Adjacent pairs overlap by about 90° (for example cam 1 and cam 2), so triangulate there too. Fuse everything into a 360° depth panorama per frame. Use a video-depth model as a prior for temporal stability, scaled to match the metric stereo depth.
 3. **ODS rendering.** For every output pixel and eye, cast the ray from the correct point on the IPD circle and intersect it with the depth panorama. Reproject into the best 2–3 source cameras and blend by visibility and viewing angle. This gives correct stereo in every direction, adjustable IPD, careful near-field handling and a smooth fade to mono at the poles.
 4. **Residual seam flow.** After the geometric warp, apply small Mistika-style flow corrections only where they're still needed.
-5. **Calibration refinement.** Start from the factory YAML and refine it with bundle adjustment on feature matches from each shoot.
+5. **Calibration refinement (done, `vuze/selfcal.py`).** SIFT matches between overlapping lenses on 8 frames; per-lens rotation, principal point and focal length solved jointly from the epipolar constraint (depth-free, the lens positions are fixed by the body), robust loss, coarse-to-fine gates, priors scaled with the match count (a shared focal change of a stereo pair is otherwise nearly unobservable). Recovers a perturbed calibration (5–36 px off) to within 3–11 px of the refined factory one; factory files themselves improve from ~1.3 to ~0.25 px median misalignment. Used automatically when a clip's own calibration is missing.
 6. **Colour.** Undo per-sensor AWB drift using the CSV gains, add a vignetting model, match gain across overlaps, and match colour between the left and right eyes.
 7. **IMU.** Level the horizon and optionally add rotational stabilisation. This only rotates the output rays, so it costs no extra resampling.
 
@@ -78,4 +78,7 @@ decode (to float) → deblock/denoise + temporal 2× SR per view → stereo deta
   - Both eyes take their detail from the lens nearest the *centre* ray through each 3D point, so invented texture is identical in L and R and sits at the correct depth (no stereo rivalry).
   - Motion-compensated temporal filtering (`vuze/temporal.py`): each lens view is aligned to the previous frame with RAFT and blended recursively wherever the alignment holds (residual-gated, so there are no trails). This averages sensor noise and compression flicker over ~4 frames before depth and SR. The same flow carries the SR detail layer, which stops GAN shimmer on moving people and with a hand-held or walking camera, where "smooth only where nothing moves" never applied. Flow-warped temporal error (`tools/warp_error.py`) improved 8% on a walking clip.
   - Model choice: Real-ESRGAN x2plus beats SwinIR-M x2 GAN here (similar detail; SwinIR smears faces and is 7× slower). Transformer models are run in overlapping patches.
-- **M5:** further editor features: keyframed direction over time, IPD, before/after comparison, batch rendering.
+  - **Video SR (FlashVSR v1.1, now the default):** clearly more real detail than Real-ESRGAN on the lens views (hair, fabric, readable text). It is a streaming video model, so it runs as a pre-pass (`vuze/flashvsr.py`, `vuze/fvsr_worker.py` in the FlashVSR Python environment) over the render range: only the lens tiles the view uses, in 77-frame chunks with 24 frames of warm-up history, cached as HEVC 4:4:4 per (tile, chunk) so it resumes. The stitcher uses (SR − bicubic), high-passed, as the same centre-ray shared detail layer, carried by the motion-compensated recursion (raw FlashVSR output varies more frame to frame than Real-ESRGAN: flow-warped error 19 vs 11 on a crop). ~1.2 s per lens per frame at 2× (tiled DiT 384 px; untiled spills VRAM).
+  - **Next: FlashVSR+** (Oct 2026, Apache-2.0, OpenImagingLab/FlashVSR_Plus, weights `ruchangyao/FlashVSR_plus` turbo/base): hybrid attention, ~2× faster DiT and 45% less memory (untiled 4K on a 4090), better quality. Needs its own environment (torch < 2.8, Triton attention on Windows) and ~7 GB of weights; the worker interface is ready for a second backend.
+- **M4.5 (done):** Vuze+ support (same layout, verified with `tools/probe_layout.py`), calibration self-refinement, frame-by-frame viewing without a preview, 2× faster previews (NVDEC decodes at half size), typed trim points.
+- **M5:** further editor features: keyframed direction over time, before/after comparison, batch rendering.

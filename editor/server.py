@@ -20,7 +20,9 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from vuze.ffmpeg import video_info
-from vuze.pipeline import Cancelled, Clip, RenderSettings, find_clips, output_name, proxy_settings, render, still
+from vuze.pipeline import (REFINED_DIR, Cancelled, Clip, FramePreview, RenderSettings, find_clips, output_name,
+                           proxy_settings, render, resolve_calib, still)
+from vuze import flashvsr
 from vuze.sr import available_models
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -33,8 +35,9 @@ LIBRARY_CACHE = WORK / "library.json"
 for d in (PROXIES, PROJECTS, STILLS):
     d.mkdir(parents=True, exist_ok=True)
 
-DEFAULT_STATE = {"roots": [r"H:\Photos1"], "output_dir": str(ROOT / "output")}
+DEFAULT_STATE = {"roots": [r"H:\Photos1"], "output_dir": str(ROOT / "output"), "proxy_fps": 55.0}
 SETTING_KEYS = {f.name for f in fields(RenderSettings)}
+LIBRARY_VERSION = 2          # bump when clip discovery changes, to rescan instead of using the cache
 
 
 def load_json(p: Path, default):
@@ -69,11 +72,11 @@ class Library:
         with self.lock:
             self.clips = found
             self.scanned = True
-        save_json(LIBRARY_CACHE, {"roots": roots, "clips": [asdict(c) for c in found.values()]})
+        save_json(LIBRARY_CACHE, {"version": LIBRARY_VERSION, "roots": roots, "clips": [asdict(c) for c in found.values()]})
 
     def load_cached(self, roots: list[str]) -> bool:
         cache = load_json(LIBRARY_CACHE, None)
-        if not cache or cache.get("roots") != roots:
+        if not cache or cache.get("roots") != roots or cache.get("version") != LIBRARY_VERSION:
             return False
         self.clips = {c["id"]: Clip(**c) for c in cache["clips"]}
         self.scanned = True
@@ -104,16 +107,37 @@ def thumb_path(c: Clip) -> Path | None:
     return None
 
 
+def preview_calib(c: Clip) -> str:
+    """Previews never wait for a self-calibration, but use one once it exists."""
+    refined = REFINED_DIR / f"{c.id}.json"
+    return str(refined) if (c.calib_source != "own" and refined.exists()) else c.calib
+
+
+SETTINGS_VERSION = 2         # 2: FlashVSR became the default upscaler
+
+
+def default_sr_model() -> str | None:
+    fv = flashvsr.available()
+    if any(m["id"] == flashvsr.DEFAULT for m in fv):
+        return flashvsr.DEFAULT
+    sr = available_models()
+    return sr[0]["id"] if sr else None
+
+
 def default_settings() -> dict:
     s = asdict(RenderSettings())
     s["eye_width"] = 2880
     s["stitch"] = "hq"
+    s["sr_model"] = default_sr_model()
     return s
 
 
 def clip_settings(cid: str) -> dict:
     s = default_settings()
-    s.update({k: v for k, v in load_json(PROJECTS / f"{cid}.json", {}).items() if k in SETTING_KEYS})
+    saved = load_json(PROJECTS / f"{cid}.json", {})
+    if saved.get("settings_version", 1) < 2:          # saved before FlashVSR existed: take the new default
+        saved.pop("sr_model", None)
+    s.update({k: v for k, v in saved.items() if k in SETTING_KEYS})
     return s
 
 
@@ -121,11 +145,15 @@ def clip_settings(cid: str) -> dict:
 # jobs (one GPU worker)
 # ----------------------------------------------------------------------------------------------
 class Jobs:
+    """Renders run one at a time; previews have their own worker so they never wait behind a long render
+    (the GPU is shared per frame through pipeline.GPU_LOCK)."""
+
     def __init__(self):
         self.jobs: dict[str, dict] = {}
         self.cancels: dict[str, threading.Event] = {}
-        self.q: queue.Queue = queue.Queue()
-        threading.Thread(target=self._worker, daemon=True).start()
+        self.queues = {"render": queue.Queue(), "proxy": queue.Queue()}
+        for q in self.queues.values():
+            threading.Thread(target=self._worker, args=(q,), daemon=True).start()
 
     def submit(self, kind: str, clip: Clip, settings: RenderSettings, out: Path) -> dict:
         for j in self.jobs.values():
@@ -137,7 +165,7 @@ class Jobs:
                "settings": asdict(settings), "created": time.time()}
         self.jobs[jid] = job
         self.cancels[jid] = threading.Event()
-        self.q.put((jid, clip, settings, out))
+        self.queues["proxy" if kind == "proxy" else "render"].put((jid, clip, settings, out))
         return job
 
     def cancel(self, jid: str):
@@ -146,9 +174,9 @@ class Jobs:
             if self.jobs[jid]["status"] == "queued":
                 self.jobs[jid].update(status="cancelled", message="cancelled")
 
-    def _worker(self):
+    def _worker(self, q: queue.Queue):
         while True:
-            jid, clip, settings, out = self.q.get()
+            jid, clip, settings, out = q.get()
             job = self.jobs[jid]
             if job["status"] == "cancelled":
                 continue
@@ -157,8 +185,17 @@ class Jobs:
             def prog(p, m, job=job):
                 job.update(progress=p, message=m)
             try:
-                render(clip.video, clip.calib, out, settings, progress=prog, cancel=self.cancels[jid])
+                if job["kind"] == "proxy":
+                    calib = preview_calib(clip)
+                else:
+                    calib = resolve_calib(clip, settings.calib_refine, progress=prog)
+                r = render(clip.video, calib, out, settings, progress=prog, cancel=self.cancels[jid])
                 job.update(status="done", progress=1.0)
+                if job["kind"] == "proxy" and r["seconds"] > 5:
+                    st = state()
+                    st["proxy_fps"] = round(0.5 * st.get("proxy_fps", r["frames"] / r["seconds"])
+                                            + 0.5 * r["frames"] / r["seconds"], 1)
+                    save_json(STATE_FILE, st)
             except Cancelled:
                 job.update(status="cancelled", message="cancelled")
             except Exception as e:  # noqa: BLE001 - report any failure to the UI
@@ -210,8 +247,12 @@ def list_clips(refresh: bool = False):
 @app.get("/api/clips/{cid}")
 def get_clip(cid: str):
     c = lib.get(cid)
-    return {**asdict(c), "info": lib.clip_info(cid), "settings": clip_settings(cid),
-            "has_proxy": proxy_path(cid).exists()}
+    info = lib.clip_info(cid)
+    nframes = info.get("frames") or info["duration"] * info["fps"]
+    return {**asdict(c), "info": info, "settings": clip_settings(cid),
+            "has_proxy": proxy_path(cid).exists(),
+            "proxy_eta": nframes / max(1.0, float(state().get("proxy_fps", 55.0))),
+            "calib_refined": (REFINED_DIR / f"{cid}.json").exists()}
 
 
 @app.put("/api/clips/{cid}/settings")
@@ -219,7 +260,7 @@ def put_settings(cid: str, body: dict = Body(...)):
     lib.get(cid)
     s = clip_settings(cid)
     s.update({k: v for k, v in body.items() if k in SETTING_KEYS})
-    save_json(PROJECTS / f"{cid}.json", s)
+    save_json(PROJECTS / f"{cid}.json", {**s, "settings_version": SETTINGS_VERSION})
     return s
 
 
@@ -247,6 +288,34 @@ def make_proxy(cid: str):
     return jobs.submit("proxy", c, proxy_settings(), proxy_path(cid))
 
 
+frame_preview = FramePreview()
+
+
+@app.get("/api/clips/{cid}/frame.jpg")
+def get_frame(cid: str, t: float = 0.0):
+    """One basic-stitched 360 over-under frame (left eye on top) for viewing clips without a preview video."""
+    import cv2
+    from fastapi.responses import Response
+    c = lib.get(cid)
+    if c.calib is None:
+        raise HTTPException(400, "no calibration file for this clip")
+    try:
+        f = frame_preview.frame(c.video, preview_calib(c), t)
+    except ValueError as e:
+        raise HTTPException(416, str(e))
+    img = (f.clamp(0, 1).permute(1, 2, 0) * 255 + 0.5).byte().cpu().numpy()[..., ::-1]
+    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 88])
+    return Response(buf.tobytes(), media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/clips/{cid}/calibrate")
+def calibrate(cid: str):
+    """Self-calibrate now (also happens automatically before rendering when needed)."""
+    c = lib.get(cid)
+    out = resolve_calib(c, "on")
+    return {"path": out, "stats": load_json(Path(out), {}).get("stats")}
+
+
 @app.post("/api/clips/{cid}/render")
 def make_render(cid: str, body: dict = Body(...)):
     c = lib.get(cid)
@@ -265,7 +334,8 @@ def make_render(cid: str, body: dict = Body(...)):
 
 @app.get("/api/models")
 def list_models():
-    return available_models()
+    """Video SR (FlashVSR, default) first, then single-image models."""
+    return flashvsr.available() + [{**m, "video": False} for m in available_models()]
 
 
 @app.post("/api/clips/{cid}/still")
@@ -282,7 +352,7 @@ def make_still(cid: str, body: dict = Body(...)):
             setattr(s, k, v)
     t = float(body.get("t", 0.0))
     t0 = time.time()
-    L, R = still(c.video, c.calib, t, s)
+    L, R = still(c.video, resolve_calib(c, s.calib_refine), t, s)
     secs = time.time() - t0
     frame = torch.cat([L, R], dim=2 if s.mode == "180" else 1)
     img = (frame.clamp(0, 1).permute(1, 2, 0) * 255 + 0.5).byte().cpu().numpy()[..., ::-1]

@@ -17,6 +17,7 @@ import torch
 from . import spatial
 from .ffmpeg import video_info
 from .gpu import DEV, GpuStitcher, View, nv12_to_rgb, rgb_to_yuv420
+from .flashvsr import is_flashvsr
 from .rig import LAYOUT, load_rig
 
 warnings.filterwarnings("ignore", message="The given buffer is not writable")
@@ -37,6 +38,9 @@ class Clip:
     video: str
     calib: str | None
     csv: str | None
+    camera: str = "Vuze"          # "Vuze" | "Vuze+"
+    calib_source: str = "own"     # "own" (file next to the clip or the same camera's) | "model" (another
+                                  # camera of the same model or the nominal one; refined from the footage)
 
     @staticmethod
     def make_id(video: str) -> str:
@@ -55,6 +59,20 @@ def _serial_from_csv(csv: Path) -> str | None:
     return None
 
 
+CALIB_DIR = Path(__file__).resolve().parent / "calib"
+NOMINAL = {"Vuze": CALIB_DIR / "vuze_nominal.yml", "Vuze+": CALIB_DIR / "vuze_plus_nominal.yml"}
+REFINED_DIR = Path(__file__).resolve().parents[1] / "work" / "calib"
+CALIB_PREFIXES = ("VUZ", "VZP")        # Vuze, Vuze+ serial number prefixes (calibration files are <serial>.yml)
+
+
+def camera_model(serial: str | None) -> str:
+    return "Vuze+" if serial and serial.upper().startswith("VZP") else "Vuze"
+
+
+def _is_calib(fn: str) -> bool:
+    return fn.upper().startswith(CALIB_PREFIXES) and fn.lower().endswith(".yml")
+
+
 def find_clips(root: str | Path, max_depth: int = 4) -> list[Clip]:
     root = Path(root)
     clips: list[Clip] = []
@@ -66,30 +84,72 @@ def find_clips(root: str | Path, max_depth: int = 4) -> list[Clip]:
             dirnames[:] = []
         dirnames[:] = [d for d in dirnames if not d.startswith((".", "$"))]
         for fn in filenames:
-            if fn.upper().startswith("VUZ") and fn.lower().endswith(".yml"):
+            if _is_calib(fn):
                 calibs.setdefault(fn[:-4].upper(), str(Path(dirpath) / fn))
         for fn in filenames:
             stem, ext = os.path.splitext(fn)
             if ext.lower() != ".mp4" or not CLIP_RE.match(stem):
                 continue
             d = Path(dirpath)
-            ymls = sorted(d.glob("VUZ*.yml"))
+            ymls = sorted(p for p in d.glob("*.yml") if _is_calib(p.name))
             csvs = [p for p in d.glob(stem + ".CSV")] + [p for p in d.glob(stem + ".csv")]
             # only Vuze clips: a calibration file alongside, or the camera's per-frame CSV log
             if not ymls and not (csvs and _serial_from_csv(csvs[0])):
                 continue
             video = str(d / fn)
             shoot = d.parent.name if d.name.upper() == stem.upper() else d.name
-            clips.append(Clip(Clip.make_id(video), stem, shoot, video,
-                              str(ymls[0]) if ymls else None, str(csvs[0]) if csvs else None))
-    # clips without a calibration file next to them: use the camera's calibration found elsewhere
+            serial = _serial_from_csv(csvs[0]) if csvs else None
+            calib = None
+            if serial:                                        # prefer the recording camera's own file
+                calib = next((str(p) for p in ymls if p.stem.upper() == serial.upper()), None)
+            if calib is None and ymls:
+                calib = str(ymls[0])
+                serial = serial or ymls[0].stem
+            clips.append(Clip(Clip.make_id(video), stem, shoot, video, calib, str(csvs[0]) if csvs else None,
+                              camera=camera_model(serial)))
+    # clips without a calibration file next to them: the same camera's calibration found elsewhere,
+    # else another camera of the same model (refined from the footage when rendering, see selfcal.py)
     for c in clips:
-        if c.calib is None and c.csv:
-            serial = _serial_from_csv(Path(c.csv))
-            if serial and f"VUZ{serial}".upper() in calibs:
-                c.calib = calibs[f"VUZ{serial}".upper()]
+        if c.calib is not None:
+            continue
+        serial = _serial_from_csv(Path(c.csv)) if c.csv else None
+        serial = serial.upper() if serial else None
+        if serial and not serial.startswith(CALIB_PREFIXES):
+            serial = "VUZ" + serial                       # very early firmware wrote the bare number
+        if serial and serial in calibs:
+            c.calib = calibs[serial]
+            continue
+        same_model = sorted(v for k, v in calibs.items() if camera_model(k) == c.camera)
+        if same_model:
+            c.calib, c.calib_source = same_model[0], "model"
+        else:                                             # nominal calibration shipped with the app
+            c.calib, c.calib_source = str(NOMINAL[c.camera]), "model"
     clips.sort(key=lambda c: (c.shoot, c.name))
     return clips
+
+
+_CALIB_LOCK = threading.Lock()
+
+
+def resolve_calib(clip: Clip, mode: str = "auto", progress: Callable[[float, str], None] | None = None) -> str:
+    """Calibration to render clip with. mode: "auto" refines from the footage only when the calibration is
+    not the camera's own, "on" always refines, "off" never. Refinements are cached in work/calib."""
+    if clip.calib is None:
+        raise ValueError("no calibration available for this clip")
+    if mode == "off" or (mode == "auto" and clip.calib_source == "own"):
+        return clip.calib
+    out = REFINED_DIR / f"{clip.id}.json"
+    with _CALIB_LOCK:
+        if out.exists():
+            try:
+                import json
+                if Path(json.loads(out.read_text())["base"]) == Path(clip.calib).resolve():
+                    return str(out)
+            except (OSError, ValueError, KeyError):
+                pass
+        from . import selfcal
+        selfcal.refine(clip.video, clip.calib, out, progress=progress)
+    return str(out)
 
 
 # ----------------------------------------------------------------------------------------------
@@ -115,8 +175,12 @@ class RenderSettings:
     stitch: str = "basic"        # "basic" (fast blend) | "hq" (depth-based ODS + flow seams)
     ipd_mm: float = 64.0
     flow_refine: bool = True
-    sr_model: str | None = None  # e.g. "realesrgan-x2" (hq only): upscale the native views before stitching
+    sr_model: str | None = None  # "flashvsr-x2" (video SR pre-pass, see flashvsr.py), "realesrgan-x2", ...
+                                 # (hq only): upscale the native views before stitching
     sr_strength: float = 0.8
+    decode_half: bool = False    # decode at half resolution (previews, basic stitch only)
+    calib_refine: str = "auto"   # "auto" (refine from the footage when the camera's own calibration is
+                                 # missing) | "on" (always) | "off"
 
     def hq_options(self):
         from .hq import HQOptions
@@ -174,15 +238,23 @@ def render(clip_video: str, calib: str, out_path: str | Path, s: RenderSettings,
         _STILL_CACHE.clear()
         torch.cuda.empty_cache()
     st = make_stitcher(rig, s)
+    src = None
+    if s.stitch == "hq" and is_flashvsr(s.sr_model):
+        src = _flashvsr_prepass(st, rig, clip_video, info, start, dur, n_expected, s, progress, cancel)
 
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = out_path.with_name(out_path.stem + ".partial.mp4")
     from .video import Encoder, StreamReader
-    readers = [StreamReader(clip_video, i, fw, fh, start, dur) for i in range(2)]
+    if s.decode_half and s.stitch == "basic":
+        fw, fh = fw // 2, fh // 2
+        readers = [StreamReader(clip_video, i, fw, fh, start, dur, resize=(fw, fh), codec=info["codec"]) for i in range(2)]
+    else:
+        readers = [StreamReader(clip_video, i, fw, fh, start, dur) for i in range(2)]
     enc = Encoder(tmp, w, h, info["fps_num"], info["fps_den"], s.codec, s.bits, s.cq, s.preset,
                   audio_src=clip_video, audio_stream=s.audio_stream, audio_start=start, duration=dur, gop=s.gop)
     n, t0, last = 0, time.time(), 0.0
+    p0 = 0.0 if src is None else src.share          # progress bar share already used by the pre-pass
     try:
         while True:
             if cancel is not None and cancel.is_set():
@@ -202,10 +274,13 @@ def render(clip_video: str, calib: str, out_path: str | Path, s: RenderSettings,
                 last, el = now, now - t0
                 rate = f"{n / el:.1f} fps" if n >= el else f"{el / n:.1f} s/frame"
                 eta = (n_expected - n) * el / n
-                progress(min(n / n_expected, 0.999), f"{n}/{n_expected} frames, {rate}, {eta / 60:.0f} min left")
+                progress(min(p0 + (1 - p0) * n / n_expected, 0.999),
+                         f"stitching {n}/{n_expected} frames, {rate}, {eta / 60:.0f} min left")
         enc.close()
     except BaseException:
         enc.abort()
+        if src is not None:
+            src.close()
         for r in readers:
             r.close()
         try:
@@ -215,6 +290,8 @@ def render(clip_video: str, calib: str, out_path: str | Path, s: RenderSettings,
         raise
     for r in readers:
         r.close()
+    if src is not None:
+        src.close()
     if s.metadata:
         spatial.inject(tmp, "lr" if s.mode == "180" else "tb", s.mode)
     os.replace(tmp, out_path)
@@ -224,6 +301,62 @@ def render(clip_video: str, calib: str, out_path: str | Path, s: RenderSettings,
     return {"frames": n, "seconds": el, "path": str(out_path), "settings": asdict(s)}
 
 
+def _decode_at(clip_video: str, info: dict, t: float, n: int = 1) -> list[list[torch.Tensor]]:
+    """n consecutive frames from time t: [[stream0, stream1], ...] on the GPU."""
+    from .video import StreamReader
+    fw, fh = info["width"], info["height"]
+    readers = [StreamReader(clip_video, i, fw, fh, t, (n + 0.5) / info["fps"]) for i in range(2)]
+    out = []
+    try:
+        for _ in range(n):
+            bufs = [r.read() for r in readers]
+            if any(b is None for b in bufs):
+                break
+            out.append([nv12_to_rgb(torch.frombuffer(b, dtype=torch.uint8).to(DEV), fw, fh) for b in bufs])
+    finally:
+        for r in readers:
+            r.close()
+    return out
+
+
+def probe_used_cameras(st, clip_video: str, info: dict, times: list[float]) -> set[int]:
+    """Cameras the HQ stitcher draws on for this view, over a few frames of the range (detail off)."""
+    st.ods.used_frac = {}
+    for t in times:
+        frames = _decode_at(clip_video, info, t)
+        if not frames:
+            continue
+        st.reset()
+        with torch.no_grad(), GPU_LOCK:
+            st(frames[0])
+    st.reset()
+    # lenses touching only a sliver of the view (e.g. the back pair at a VR180 window's edges) add
+    # nothing visible but would cost a full FlashVSR pass each; they simply get no SR detail
+    return {c for c, f in st.ods.used_frac.items() if f > 0.002}
+
+
+def _flashvsr_prepass(st, rig, clip_video, info, start, dur, n_frames, s, progress, cancel):
+    from .flashvsr import FlashVSRSource, used_tiles
+    if progress:
+        progress(0.0, "FlashVSR: finding the lenses this view uses")
+    times = [start + dur * f for f in (0.02, 0.5, 0.95)]
+    cams = probe_used_cameras(st, clip_video, info, times)
+    src = FlashVSRSource(s.sr_model, clip_video, start, n_frames, f"{info['fps_num']}/{info['fps_den']}",
+                         info["width"], info["height"], used_tiles(rig, cams))
+    # progress bar share of the pre-pass, from the expected costs (~4 s/frame for the stitch itself)
+    pre = src.eta_seconds()
+    src.share = pre / (pre + n_frames * 4.0)
+    with GPU_LOCK:
+        torch.cuda.empty_cache()                   # give the FlashVSR process the room
+    try:
+        src.prepare(progress=(lambda f, m: progress(src.share * f, m)) if progress else None, cancel=cancel)
+    except InterruptedError:
+        raise Cancelled()
+    src.open()
+    st.sr_source = src
+    return src
+
+
 @torch.no_grad()
 def still(clip_video: str, calib: str, t: float, s: RenderSettings) -> tuple[torch.Tensor, torch.Tensor]:
     """Stitch the single frame at time t with settings s; returns (L, R) (3,H,W) float on the GPU."""
@@ -231,6 +364,8 @@ def still(clip_video: str, calib: str, t: float, s: RenderSettings) -> tuple[tor
     info = video_info(clip_video)
     fw, fh = info["width"], info["height"]
     t = min(max(0.0, t), max(0.0, info["duration"] - 2 / info["fps"]))
+    if s.stitch == "hq" and is_flashvsr(s.sr_model):
+        return _still_flashvsr(clip_video, calib, t, s, info)
     readers = [StreamReader(clip_video, i, fw, fh, t, 1.5 / info["fps"]) for i in range(2)]
     try:
         bufs = [r.read() for r in readers]
@@ -255,8 +390,93 @@ def still(clip_video: str, calib: str, t: float, s: RenderSettings) -> tuple[tor
 
 
 _STILL_CACHE: dict = {}
+FVSR_STILL_HISTORY = 16                               # frames of history FlashVSR sees before a still
+
+
+def _still_flashvsr(clip_video, calib, t, s, info):
+    """A still with video SR: FlashVSR runs over the frames leading up to t (it needs history), then the
+    last one is stitched with that detail."""
+    from .flashvsr import FlashVSRSource, used_tiles
+    fps = info["fps"]
+    t0 = max(0.0, t - FVSR_STILL_HISTORY / fps)
+    n = int(round((t - t0) * fps)) + 1
+    rig = load_rig(calib, LAYOUT)
+    with GPU_LOCK:
+        _STILL_CACHE.clear()
+        torch.cuda.empty_cache()
+    st = make_stitcher(rig, s)
+    cams = probe_used_cameras(st, clip_video, info, [t])
+    src = FlashVSRSource(s.sr_model, clip_video, t0, n, f"{info['fps_num']}/{info['fps_den']}",
+                         info["width"], info["height"], used_tiles(rig, cams))
+    with GPU_LOCK:
+        torch.cuda.empty_cache()
+    src.prepare()
+    src.open(skip=n - 1)
+    st.sr_source = src
+    frames = _decode_at(clip_video, info, t0, n)         # same seek as the pre-pass: last = frame at t
+    try:
+        with GPU_LOCK:
+            st.reset()
+            L, R = st(frames[-1])
+            torch.cuda.synchronize()
+    finally:
+        src.close()
+    del st
+    return L, R
 
 
 def proxy_settings() -> RenderSettings:
     """Low-res 360 over-under H.264 used by the editor: browser friendly, keyframe every 15 frames for scrubbing."""
-    return RenderSettings(mode="360", eye_width=2048, codec="h264", bits=8, cq=24, preset="p4", gop=15, metadata=False)
+    return RenderSettings(mode="360", eye_width=2048, codec="h264", bits=8, cq=24, preset="p4", gop=15, metadata=False,
+                          decode_half=True)
+
+
+class FramePreview:
+    """Single basic-stitched 360 over-under frames on demand, for clips without a preview video.
+    Keeps the decoders open, so stepping forward (frame by frame or playing) only decodes the new frames."""
+    WIDTH = 2048
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.key = None
+        self.readers = None
+        self.next_idx = None
+        self.stitcher = None
+        self.stitch_key = None
+
+    def _close(self):
+        if self.readers:
+            for r in self.readers:
+                r.close()
+        self.readers = None
+
+    @torch.no_grad()
+    def frame(self, clip_video: str, calib: str, t: float) -> torch.Tensor:
+        """(3, W, W) RGB float on the GPU: 360 over-under, left eye on top."""
+        from .video import StreamReader
+        with self.lock:
+            info = video_info(clip_video)
+            fps = info["fps"]
+            fw, fh = info["width"] // 2, info["height"] // 2
+            idx = int(round(max(0.0, min(t, info["duration"] - 1.5 / fps)) * fps))
+            if self.key != clip_video or self.readers is None or not (self.next_idx <= idx <= self.next_idx + 45):
+                self._close()
+                ts = idx / fps
+                self.readers = [StreamReader(clip_video, i, fw, fh, ts, None, prefetch=3,
+                                             resize=(fw, fh), codec=info["codec"]) for i in range(2)]
+                self.key, self.next_idx = clip_video, idx
+            bufs = None
+            while self.next_idx <= idx:
+                bufs = [r.read() for r in self.readers]
+                if any(b is None for b in bufs):
+                    self._close()
+                    raise ValueError(f"could not decode a frame at {t:.2f}s")
+                self.next_idx += 1
+            if self.stitch_key != calib:
+                s = RenderSettings(mode="360", eye_width=self.WIDTH, stitch="basic")
+                self.stitcher = make_stitcher(load_rig(calib, LAYOUT), s)
+                self.stitch_key = calib
+            with GPU_LOCK:
+                streams = [nv12_to_rgb(torch.frombuffer(b, dtype=torch.uint8).to(DEV), fw, fh) for b in bufs]
+                L, R = self.stitcher(streams)
+                return torch.cat([L, R], 1)

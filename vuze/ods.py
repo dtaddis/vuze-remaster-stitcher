@@ -30,6 +30,7 @@ class OdsRenderer:
         self.rig, self.width, self.height = rig, width, height
         self.occlusion = occlusion
         self.used: set[int] = set()        # cameras that contributed to any render so far
+        self.used_frac: dict[int, float] = {}   # camera -> largest share of output pixels it weighted > 5%
         self.lowfreq_blend = os.environ.get("VUZE_LOWFREQ", "1") == "1"
         self.quality_k = float(os.environ.get("VUZE_QK", "3"))
         self.consensus_tau = float(os.environ.get("VUZE_CONSENSUS", "0.12"))
@@ -349,6 +350,10 @@ class OdsRenderer:
                 continue
             if track:
                 self.used.add(cam.idx)
+                # share of the output where this camera carries real weight (for choosing which lenses
+                # a video-SR pre-pass needs)
+                f = float((w > 0.05).float().mean())
+                self.used_frac[cam.idx] = max(self.used_frac.get(cam.idx, 0.0), f)
             grid = to_grid(gx, gy)[None]
             img = F.grid_sample(streams[cam.stream][None], grid, mode="bicubic", padding_mode="border", align_corners=False)[0]
             ext = None

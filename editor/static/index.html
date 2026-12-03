@@ -31,7 +31,7 @@
             <button data-v="0" class="on">L</button><button data-v="1">R</button><button data-v="2">Anaglyph</button>
           </div>
         </div>
-        <div class="canvas-wrap pano-wrap"><canvas id="pano"></canvas><div class="overlay-msg" id="panoMsg"></div></div>
+        <div class="canvas-wrap pano-wrap"><canvas id="pano"></canvas><div class="overlay-msg" id="panoMsg"></div><div class="banner" id="panoBanner" hidden></div></div>
       </div>
       <div class="view">
         <div class="view-head">
@@ -87,13 +87,17 @@
       <label class="row"><span>IPD</span><input type="range" id="ipd" min="40" max="80" step="1"><b id="ipdLbl"></b></label>
       <label class="check"><input type="checkbox" id="flowRefine"> Optical-flow seam alignment</label>
     </div>
+    <label class="row"><span>Calib.</span><select id="calibRefine" title="Lens calibration">
+      <option value="auto">Auto (refine if borrowed)</option><option value="on">Refine from footage</option><option value="off">Factory file only</option></select><i></i></label>
+    <div class="kv"><span id="calibSrc">–</span><button class="ghost small" id="calibBtn" title="Match features between overlapping lenses and solve the lens calibration for this clip (1–3 min)">Calibrate now</button></div>
     <div class="kv"><span>Est. speed</span><b id="speedLbl">–</b></div>
     <div class="btns"><button class="ghost small" id="stillBtn" title="Render the frame at the playhead at full quality (S)">Full-quality still at playhead</button></div>
 
-    <h2>Range</h2>
-    <div class="kv"><span>In</span><b id="inLbl">start</b></div>
-    <div class="kv"><span>Out</span><b id="outLbl">end</b></div>
+    <h2>Trim</h2>
+    <label class="row"><span>Start</span><input id="inTime" placeholder="start of clip" title="m:ss.ff or seconds; empty = start of clip"><button class="ghost small" id="setIn2" title="Start at the playhead (I)">⇤ here</button></label>
+    <label class="row"><span>End</span><input id="outTime" placeholder="end of clip" title="m:ss.ff or seconds; empty = end of clip"><button class="ghost small" id="setOut2" title="End at the playhead (O)">here ⇥</button></label>
     <div class="kv"><span>Length</span><b id="lenLbl">–</b></div>
+    <p class="hint">Drag the blue handles on the timeline, or I / O at the playhead. [ and ] jump to the trim points. Renders cover only the trimmed range.</p>
 
     <h2>Encoding</h2>
     <label class="row"><span>Per eye</span><select id="eyeWidth"></select></label>

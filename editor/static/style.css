@@ -104,3 +104,9 @@ label.check { display: flex; gap: 8px; align-items: center; margin: 6px 0; color
 #stillCanvas { display: block; flex: none; }
 .still-view.fit #stillCanvas { max-width: 100%; max-height: calc(94vh - 50px); }
 .still-msg { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--dim); }
+
+.banner { position: absolute; left: 8px; right: 8px; top: 8px; display: flex; align-items: center; gap: 10px; padding: 6px 10px; border-radius: 6px;
+  background: rgba(18,20,23,.82); border: 1px solid var(--line); color: var(--dim); font-size: 12px; }
+.banner .bar { flex: 1; margin: 0; }
+.banner b { color: var(--text); font-weight: 500; }
+.badge.warn { color: var(--accent2); }

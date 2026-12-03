@@ -1,0 +1,482 @@
+%YAML:1.0
+CamModel_V2_Set:
+   CAM_0:
+      VERSION: 3
+      K: !!opencv-matrix
+         rows: 3
+         cols: 3
+         dt: d
+         data: [ 5.4666062400259432e+02, 0., 5.3677463653087125e+02, 0.,
+             5.4666062400259432e+02, 8.0230309690442925e+02, 0., 0., 1. ]
+      R: !!opencv-matrix
+         rows: 3
+         cols: 3
+         dt: d
+         data: [ 1.0000000000000002e+00, 1.2663481374630692e-16,
+             -9.8323584517279183e-17, 1.2663481374630692e-16,
+             1.0000000000000002e+00, -1.8735013540549517e-16,
+             -9.8323584517279183e-17, -1.8735013540549517e-16,
+             1.0000000000000004e+00 ]
+      CamCenter: !!opencv-matrix
+         rows: 3
+         cols: 1
+         dt: d
+         data: [ 2.9016884194137564e+01, -2.0727078051614958e-01,
+             5.7960168521900712e+01 ]
+      t: !!opencv-matrix
+         rows: 3
+         cols: 1
+         dt: d
+         data: [ -2.9016884194137564e+01, 2.0727078051615683e-01,
+             -5.7960168521900741e+01 ]
+      DistortionCoeffs_0: 1.
+      DistortionCoeffs_1: 0.
+      DistortionCoeffs_2: -3.9996068032707534e-02
+      DistortionCoeffs_3: 0.
+      DistortionCoeffs_4: -1.0742264924747842e-02
+      DistortionCoeffs_5: 0.
+      DistortionCoeffs_6: 5.5875725127881937e-03
+      DistortionCoeffs_7: 0.
+      DistortionCoeffs_8: -1.3531097197529711e-03
+      DistortionCoeffs_9: 0.
+      DistortionCoeffs_10: 0.
+      InvDistortionCoeffs_0: 1.
+      InvDistortionCoeffs_1: 0.
+      InvDistortionCoeffs_2: 0.
+      InvDistortionCoeffs_3: 0.
+      InvDistortionCoeffs_4: 0.
+      InvDistortionCoeffs_5: 0.
+      InvDistortionCoeffs_6: 0.
+      InvDistortionCoeffs_7: 0.
+      InvDistortionCoeffs_8: 0.
+      InvDistortionCoeffs_9: 0.
+      InvDistortionCoeffs_10: 0.
+      DistortionCoeffs: [ 0., 0., 0., 0. ]
+      Fov_deg: 104
+      StraightSrcImageSize: [ 1088, 1600 ]
+      ImageCircleCenter: [ 5.3677463653087125e+02,
+          8.0230309690442925e+02 ]
+      ImageCircleRadius: 7.8588226318359375e+02
+      MeasuredCircleCenter: [ 5.3677463653087125e+02,
+          8.0230309690442925e+02 ]
+      MeasuredCircleRadius: 0.
+   CAM_1:
+      VERSION: 3
+      K: !!opencv-matrix
+         rows: 3
+         cols: 3
+         dt: d
+         data: [ 5.4487187868830176e+02, 0., 5.5220991936202472e+02, 0.,
+             5.4487187868830176e+02, 8.0903247488089107e+02, 0., 0., 1. ]
+      R: !!opencv-matrix
+         rows: 3
+         cols: 3
+         dt: d
+         data: [ 9.9944992498050444e-01, 5.6225546406304776e-03,
+             -3.2683854359256942e-02, -5.7286880880664456e-03,
+             9.9997861528125753e-01, -3.1545384715245938e-03,
+             3.2665418859301819e-02, 3.3400388458531341e-03,
+             9.9946076188675614e-01 ]
+      CamCenter: !!opencv-matrix
+         rows: 3
+         cols: 1
+         dt: d
+         data: [ -2.9900937214518574e+01, -2.2044486018925152e-01,
+             5.6618494347905262e+01 ]
+      t: !!opencv-matrix
+         rows: 3
+         cols: 1
+         dt: d
+         data: [ 3.1736239542476369e+01, 2.2775222181534782e-01,
+             -5.5610500565044049e+01 ]
+      DistortionCoeffs_0: 1.
+      DistortionCoeffs_1: 0.
+      DistortionCoeffs_2: -4.0034868861633252e-02
+      DistortionCoeffs_3: 0.
+      DistortionCoeffs_4: -1.0815808552222647e-02
+      DistortionCoeffs_5: 0.
+      DistortionCoeffs_6: 5.7002834543367405e-03
+      DistortionCoeffs_7: 0.
+      DistortionCoeffs_8: -1.4037385159643033e-03
+      DistortionCoeffs_9: 0.
+      DistortionCoeffs_10: 0.
+      InvDistortionCoeffs_0: 1.
+      InvDistortionCoeffs_1: 0.
+      InvDistortionCoeffs_2: 0.
+      InvDistortionCoeffs_3: 0.
+      InvDistortionCoeffs_4: 0.
+      InvDistortionCoeffs_5: 0.
+      InvDistortionCoeffs_6: 0.
+      InvDistortionCoeffs_7: 0.
+      InvDistortionCoeffs_8: 0.
+      InvDistortionCoeffs_9: 0.
+      InvDistortionCoeffs_10: 0.
+      DistortionCoeffs: [ 0., 0., 0., 0. ]
+      Fov_deg: 103
+      StraightSrcImageSize: [ 1088, 1600 ]
+      ImageCircleCenter: [ 5.5220991936202472e+02,
+          8.0903247488089107e+02 ]
+      ImageCircleRadius: 7.8061352539062500e+02
+      MeasuredCircleCenter: [ 5.5220991936202472e+02,
+          8.0903247488089107e+02 ]
+      MeasuredCircleRadius: 0.
+   CAM_2:
+      VERSION: 3
+      K: !!opencv-matrix
+         rows: 3
+         cols: 3
+         dt: d
+         data: [ 5.4160111919146345e+02, 0., 5.3340862263771703e+02, 0.,
+             5.4160111919146345e+02, 7.9992555228179731e+02, 0., 0., 1. ]
+      R: !!opencv-matrix
+         rows: 3
+         cols: 3
+         dt: d
+         data: [ 6.4572839685338168e-03, -5.7136456532663887e-03,
+             -9.9996282817767679e-01, -1.7477133399283317e-03,
+             9.9998208453799942e-01, -5.7250415822242091e-03,
+             9.9997762424057846e-01, 1.7846165934664749e-03,
+             6.4471824685805321e-03 ]
+      CamCenter: !!opencv-matrix
+         rows: 3
+         cols: 1
+         dt: d
+         data: [ -5.8972646358471053e+01, -4.4577186908749267e-01,
+             2.7647339786909249e+01 ]
+      t: !!opencv-matrix
+         rows: 3
+         cols: 1
+         dt: d
+         data: [ 2.8024568226317392e+01, 5.0097877206487262e-01,
+             5.8793874888221104e+01 ]
+      DistortionCoeffs_0: 1.
+      DistortionCoeffs_1: 0.
+      DistortionCoeffs_2: -4.4764665030873126e-02
+      DistortionCoeffs_3: 0.
+      DistortionCoeffs_4: -5.1488710292917263e-03
+      DistortionCoeffs_5: 0.
+      DistortionCoeffs_6: 3.1343304838901982e-03
+      DistortionCoeffs_7: 0.
+      DistortionCoeffs_8: -9.8776323479171342e-04
+      DistortionCoeffs_9: 0.
+      DistortionCoeffs_10: 0.
+      InvDistortionCoeffs_0: 1.
+      InvDistortionCoeffs_1: 0.
+      InvDistortionCoeffs_2: 0.
+      InvDistortionCoeffs_3: 0.
+      InvDistortionCoeffs_4: 0.
+      InvDistortionCoeffs_5: 0.
+      InvDistortionCoeffs_6: 0.
+      InvDistortionCoeffs_7: 0.
+      InvDistortionCoeffs_8: 0.
+      InvDistortionCoeffs_9: 0.
+      InvDistortionCoeffs_10: 0.
+      DistortionCoeffs: [ 0., 0., 0., 0. ]
+      Fov_deg: 104
+      StraightSrcImageSize: [ 1088, 1600 ]
+      ImageCircleCenter: [ 5.3340862263771703e+02,
+          7.9992555228179731e+02 ]
+      ImageCircleRadius: 7.7892047119140625e+02
+      MeasuredCircleCenter: [ 5.3340862263771703e+02,
+          7.9992555228179731e+02 ]
+      MeasuredCircleRadius: 0.
+   CAM_3:
+      VERSION: 3
+      K: !!opencv-matrix
+         rows: 3
+         cols: 3
+         dt: d
+         data: [ 5.4395825550774919e+02, 0., 5.6381626866309455e+02, 0.,
+             5.4395825550774919e+02, 8.0863796966572374e+02, 0., 0., 1. ]
+      R: !!opencv-matrix
+         rows: 3
+         cols: 3
+         dt: d
+         data: [ -3.2554042023437382e-02, -5.3258817841387463e-03,
+             -9.9945578658145606e-01, -1.6235957167793399e-02,
+             9.9985667049136795e-01, -4.7991841766152734e-03,
+             9.9933809496225168e-01, 1.6070888498675839e-02,
+             -3.2635846857118074e-02 ]
+      CamCenter: !!opencv-matrix
+         rows: 3
+         cols: 1
+         dt: d
+         data: [ -5.8296120089064488e+01, -7.8654094479270215e-02,
+             -2.9892574433433253e+01 ]
+      t: !!opencv-matrix
+         rows: 3
+         cols: 1
+         dt: d
+         data: [ -3.1774499738903547e+01, -1.0113104580072618e+00,
+             5.7283228153304165e+01 ]
+      DistortionCoeffs_0: 1.
+      DistortionCoeffs_1: 0.
+      DistortionCoeffs_2: -4.6166046347812795e-02
+      DistortionCoeffs_3: 0.
+      DistortionCoeffs_4: -5.1561923604983597e-04
+      DistortionCoeffs_5: 0.
+      DistortionCoeffs_6: -6.1926617367795206e-04
+      DistortionCoeffs_7: 0.
+      DistortionCoeffs_8: -1.4031374417375941e-04
+      DistortionCoeffs_9: 0.
+      DistortionCoeffs_10: 0.
+      InvDistortionCoeffs_0: 1.
+      InvDistortionCoeffs_1: 0.
+      InvDistortionCoeffs_2: 0.
+      InvDistortionCoeffs_3: 0.
+      InvDistortionCoeffs_4: 0.
+      InvDistortionCoeffs_5: 0.
+      InvDistortionCoeffs_6: 0.
+      InvDistortionCoeffs_7: 0.
+      InvDistortionCoeffs_8: 0.
+      InvDistortionCoeffs_9: 0.
+      InvDistortionCoeffs_10: 0.
+      DistortionCoeffs: [ 0., 0., 0., 0. ]
+      Fov_deg: 110
+      StraightSrcImageSize: [ 1088, 1600 ]
+      ImageCircleCenter: [ 5.6381626866309455e+02,
+          8.0863796966572374e+02 ]
+      ImageCircleRadius: 7.9987506103515625e+02
+      MeasuredCircleCenter: [ 5.6381626866309455e+02,
+          8.0863796966572374e+02 ]
+      MeasuredCircleRadius: 0.
+   CAM_4:
+      VERSION: 3
+      K: !!opencv-matrix
+         rows: 3
+         cols: 3
+         dt: d
+         data: [ 5.4656501014211926e+02, 0., 5.5607526199066319e+02, 0.,
+             5.4656501014211926e+02, 8.1178285002517282e+02, 0., 0., 1. ]
+      R: !!opencv-matrix
+         rows: 3
+         cols: 3
+         dt: d
+         data: [ -9.9995877289437785e-01, -8.3202682233496847e-03,
+             -3.6367084379244638e-03, -8.3245924805608329e-03,
+             9.9996465900557430e-01, 1.1755423848843587e-03,
+             3.6267990850816891e-03, 1.2057680363906833e-03,
+             -9.9999269619924713e-01 ]
+      CamCenter: !!opencv-matrix
+         rows: 3
+         cols: 1
+         dt: d
+         data: [ -2.8394023473025623e+01, 2.1045802916688852e-01,
+             -5.7590628853322443e+01 ]
+      t: !!opencv-matrix
+         rows: 3
+         cols: 1
+         dt: d
+         data: [ -2.8600542128264692e+01, -3.7911904047804518e-01,
+             -5.7487482568054880e+01 ]
+      DistortionCoeffs_0: 1.
+      DistortionCoeffs_1: 0.
+      DistortionCoeffs_2: -4.8220717699643166e-02
+      DistortionCoeffs_3: 0.
+      DistortionCoeffs_4: -2.5634201297780818e-03
+      DistortionCoeffs_5: 0.
+      DistortionCoeffs_6: 2.5735878769554046e-03
+      DistortionCoeffs_7: 0.
+      DistortionCoeffs_8: -9.6928461411855120e-04
+      DistortionCoeffs_9: 0.
+      DistortionCoeffs_10: 0.
+      InvDistortionCoeffs_0: 1.
+      InvDistortionCoeffs_1: 0.
+      InvDistortionCoeffs_2: 0.
+      InvDistortionCoeffs_3: 0.
+      InvDistortionCoeffs_4: 0.
+      InvDistortionCoeffs_5: 0.
+      InvDistortionCoeffs_6: 0.
+      InvDistortionCoeffs_7: 0.
+      InvDistortionCoeffs_8: 0.
+      InvDistortionCoeffs_9: 0.
+      InvDistortionCoeffs_10: 0.
+      DistortionCoeffs: [ 0., 0., 0., 0. ]
+      Fov_deg: 104
+      StraightSrcImageSize: [ 1088, 1600 ]
+      ImageCircleCenter: [ 5.5607526199066319e+02,
+          8.1178285002517282e+02 ]
+      ImageCircleRadius: 7.8487023925781250e+02
+      MeasuredCircleCenter: [ 5.5607526199066319e+02,
+          8.1178285002517282e+02 ]
+      MeasuredCircleRadius: 0.
+   CAM_5:
+      VERSION: 3
+      K: !!opencv-matrix
+         rows: 3
+         cols: 3
+         dt: d
+         data: [ 5.4838634317142760e+02, 0., 5.5309317338473761e+02, 0.,
+             5.4838634317142760e+02, 7.8204658237870842e+02, 0., 0., 1. ]
+      R: !!opencv-matrix
+         rows: 3
+         cols: 3
+         dt: d
+         data: [ -9.9920560135012659e-01, -2.2751679722591862e-02,
+             3.2718913495611103e-02, -2.2761769454916224e-02,
+             9.9974091530822451e-01, 6.4108934172003862e-05,
+             -3.2711895111930588e-02, -6.8068235968115134e-04,
+             -9.9946459096343798e-01 ]
+      CamCenter: !!opencv-matrix
+         rows: 3
+         cols: 1
+         dt: d
+         data: [ 2.9743664348040870e+01, 2.5314411033566131e-01,
+             -5.6898080273827375e+01 ]
+      t: !!opencv-matrix
+         rows: 3
+         cols: 1
+         dt: d
+         data: [ 3.1587438841508213e+01, 4.2758758134544539e-01,
+             -5.5894472588357793e+01 ]
+      DistortionCoeffs_0: 1.
+      DistortionCoeffs_1: 0.
+      DistortionCoeffs_2: -4.9793670596401954e-02
+      DistortionCoeffs_3: 0.
+      DistortionCoeffs_4: 4.2429384695736233e-04
+      DistortionCoeffs_5: 0.
+      DistortionCoeffs_6: 4.1150690591925364e-04
+      DistortionCoeffs_7: 0.
+      DistortionCoeffs_8: -4.7540332487507362e-04
+      DistortionCoeffs_9: 0.
+      DistortionCoeffs_10: 0.
+      InvDistortionCoeffs_0: 1.
+      InvDistortionCoeffs_1: 0.
+      InvDistortionCoeffs_2: 0.
+      InvDistortionCoeffs_3: 0.
+      InvDistortionCoeffs_4: 0.
+      InvDistortionCoeffs_5: 0.
+      InvDistortionCoeffs_6: 0.
+      InvDistortionCoeffs_7: 0.
+      InvDistortionCoeffs_8: 0.
+      InvDistortionCoeffs_9: 0.
+      InvDistortionCoeffs_10: 0.
+      DistortionCoeffs: [ 0., 0., 0., 0. ]
+      Fov_deg: 107
+      StraightSrcImageSize: [ 1088, 1600 ]
+      ImageCircleCenter: [ 5.5309317338473761e+02,
+          7.8204658237870842e+02 ]
+      ImageCircleRadius: 7.9740112304687500e+02
+      MeasuredCircleCenter: [ 5.5309317338473761e+02,
+          7.8204658237870842e+02 ]
+      MeasuredCircleRadius: 0.
+   CAM_6:
+      VERSION: 3
+      K: !!opencv-matrix
+         rows: 3
+         cols: 3
+         dt: d
+         data: [ 5.4499201649477493e+02, 0., 5.2507079216600789e+02, 0.,
+             5.4499201649477493e+02, 7.8912431447770666e+02, 0., 0., 1. ]
+      R: !!opencv-matrix
+         rows: 3
+         cols: 3
+         dt: d
+         data: [ -6.3966658510985286e-03, -5.0077606764317890e-04,
+             9.9997941573280380e-01, -2.5847687805913185e-03,
+             9.9999654222997170e-01, 4.8425040182269478e-04,
+             -9.9997620053496328e-01, -2.5816179870115658e-03,
+             -6.3979381232448897e-03 ]
+      CamCenter: !!opencv-matrix
+         rows: 3
+         cols: 1
+         dt: d
+         data: [ 5.8800375292127299e+01, -2.5596404005786938e-01,
+             -2.8910792572376138e+01 ]
+      t: !!opencv-matrix
+         rows: 3
+         cols: 1
+         dt: d
+         data: [ 2.9286195636894465e+01, 4.2194859225541287e-01,
+             5.8613345611309519e+01 ]
+      DistortionCoeffs_0: 1.
+      DistortionCoeffs_1: 0.
+      DistortionCoeffs_2: -4.3802261669607434e-02
+      DistortionCoeffs_3: 0.
+      DistortionCoeffs_4: -2.2582087539800549e-03
+      DistortionCoeffs_5: 0.
+      DistortionCoeffs_6: -4.9428030785275397e-04
+      DistortionCoeffs_7: 0.
+      DistortionCoeffs_8: 1.9097372099597984e-05
+      DistortionCoeffs_9: 0.
+      DistortionCoeffs_10: 0.
+      InvDistortionCoeffs_0: 1.
+      InvDistortionCoeffs_1: 0.
+      InvDistortionCoeffs_2: 0.
+      InvDistortionCoeffs_3: 0.
+      InvDistortionCoeffs_4: 0.
+      InvDistortionCoeffs_5: 0.
+      InvDistortionCoeffs_6: 0.
+      InvDistortionCoeffs_7: 0.
+      InvDistortionCoeffs_8: 0.
+      InvDistortionCoeffs_9: 0.
+      InvDistortionCoeffs_10: 0.
+      DistortionCoeffs: [ 0., 0., 0., 0. ]
+      Fov_deg: 120
+      StraightSrcImageSize: [ 1088, 1600 ]
+      ImageCircleCenter: [ 5.2507079216600789e+02,
+          7.8912431447770666e+02 ]
+      ImageCircleRadius: 8.3297253417968750e+02
+      MeasuredCircleCenter: [ 5.2507079216600789e+02,
+          7.8912431447770666e+02 ]
+      MeasuredCircleRadius: 0.
+   CAM_7:
+      VERSION: 3
+      K: !!opencv-matrix
+         rows: 3
+         cols: 3
+         dt: d
+         data: [ 5.4299043093573346e+02, 0., 5.4017890192853383e+02, 0.,
+             5.4299043093573346e+02, 7.9206776976339165e+02, 0., 0., 1. ]
+      R: !!opencv-matrix
+         rows: 3
+         cols: 3
+         dt: d
+         data: [ 3.1088991705011063e-02, -3.1536032467093258e-03,
+             9.9951164544557891e-01, 7.8941108164457853e-04,
+             9.9999478815581444e-01, 3.1305736459495653e-03,
+             -9.9951630873383512e-01, 6.9169919103650133e-04,
+             3.1091319163380357e-02 ]
+      CamCenter: !!opencv-matrix
+         rows: 3
+         cols: 1
+         dt: d
+         data: [ 5.8002803300773991e+01, 7.4450350482748351e-01,
+             3.1066073476243965e+01 ]
+      t: !!opencv-matrix
+         rows: 3
+         cols: 1
+         dt: d
+         data: [ -3.2851803019789003e+01, -8.8754231119116467e-01,
+             5.7008347673329389e+01 ]
+      DistortionCoeffs_0: 1.
+      DistortionCoeffs_1: 0.
+      DistortionCoeffs_2: -4.4678726910723318e-02
+      DistortionCoeffs_3: 0.
+      DistortionCoeffs_4: 1.9736589960058356e-03
+      DistortionCoeffs_5: 0.
+      DistortionCoeffs_6: -3.7620412466483964e-03
+      DistortionCoeffs_7: 0.
+      DistortionCoeffs_8: 8.0982105050914034e-04
+      DistortionCoeffs_9: 0.
+      DistortionCoeffs_10: 0.
+      InvDistortionCoeffs_0: 1.
+      InvDistortionCoeffs_1: 0.
+      InvDistortionCoeffs_2: 0.
+      InvDistortionCoeffs_3: 0.
+      InvDistortionCoeffs_4: 0.
+      InvDistortionCoeffs_5: 0.
+      InvDistortionCoeffs_6: 0.
+      InvDistortionCoeffs_7: 0.
+      InvDistortionCoeffs_8: 0.
+      InvDistortionCoeffs_9: 0.
+      InvDistortionCoeffs_10: 0.
+      DistortionCoeffs: [ 0., 0., 0., 0. ]
+      Fov_deg: 120
+      StraightSrcImageSize: [ 1088, 1600 ]
+      ImageCircleCenter: [ 5.4017890192853383e+02,
+          7.9206776976339165e+02 ]
+      ImageCircleRadius: 9.3741052246093750e+02
+      MeasuredCircleCenter: [ 5.4017890192853383e+02,
+          7.9206776976339165e+02 ]
+      MeasuredCircleRadius: 0.

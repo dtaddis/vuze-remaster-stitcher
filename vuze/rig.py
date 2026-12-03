@@ -99,6 +99,11 @@ def _seq(node) -> np.ndarray:
 
 
 def load_rig(yml: str | Path, layout: dict[int, tuple[int, int, int]] | None = None, **kw) -> Rig:
+    if str(yml).lower().endswith(".json"):             # refined calibration (selfcal.py): base + corrections
+        import json
+        from .selfcal import apply_corrections
+        data = json.loads(Path(yml).read_text())
+        return apply_corrections(load_rig(data["base"], layout, **kw), data)
     fs = cv2.FileStorage(str(yml), cv2.FILE_STORAGE_READ)
     root = fs.getNode("CamModel_V2_Set")
     cams = []
