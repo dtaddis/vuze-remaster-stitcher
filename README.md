@@ -24,7 +24,7 @@ The editor opens at http://127.0.0.1:8180.
 - **Stitching**:
   - **Depth + flow** (default) estimates depth every frame and renders true omni-directional stereo, so the VR180 window can point anywhere. It also aligns lens seams with optical flow.
   - **Upscale** super-resolves the lens views 2× before stitching. **Detail** sets how much of the added detail is kept.
-    - **FlashVSR** (default): a video super-resolution model (one-step diffusion) that uses the neighbouring frames, so it recovers real detail (hair, fabric, text) that single-frame models can't, and is more stable over time. It runs as a pre-pass over the trimmed range on the lenses the view uses, cached in `work/sr_cache/` (an interrupted render resumes it), so renders are slower: roughly +8 s/frame for VR180 at 2×. **4×→2×** gives the most detail at ~4× the cost. A full-quality still runs it over the 16 preceding frames (1–3 min).
+    - **FlashVSR+ turbo** (default when installed; otherwise FlashVSR v1.1): a video super-resolution model (one-step diffusion) that uses the neighbouring frames, so it recovers real detail (hair, fabric, text) that single-frame models can't, and is more stable over time. It runs as a pre-pass over the trimmed range on the lenses the view uses, cached in `work/sr_cache/` (an interrupted render resumes it), so renders are slower: roughly +6 s/frame for VR180 at 2× with FlashVSR+ (+8 s with v1.1). FlashVSR+ gives the most natural faces and textures; the v1.1 **4×→2×** option gives the most (sometimes invented) detail at ~4× the cost. A full-quality still runs it over the 16 preceding frames (1–3 min).
     - **Real-ESRGAN 2×**: single-frame, fast.
   - **Calib.**: *Auto* refines the lens calibration from the footage only when it is borrowed; *Refine from footage* does it for any clip (on the test clips it cut the median lens-to-lens misalignment from ~1.3 px to ~0.25 px); **Calibrate now** runs it immediately (1–2 min, cached in `work/calib/`).
   - **IPD** sets the stereo strength.
@@ -46,6 +46,8 @@ uv run python tools/render.py "H:\...\HET_0001\HET_0001.MP4" --mode 180 --eye-wi
 Speed on an RTX 4090, VR180 at 3840 per eye: about 3.2 s/frame for `--hq` and 6.3 s/frame with `--sr`. The basic stitch runs in real time.
 
 FlashVSR runs in a separate Python environment that has it installed (by default the ComfyUI one of `D:\dtaddis\ai-remaster-pipeline`, with the `ComfyUI-FlashVSR_Ultra_Fast` node and `models/FlashVSR-v1.1`): set `VUZE_FLASHVSR_PYTHON` and `VUZE_FLASHVSR_COMFY` to point elsewhere.
+
+FlashVSR+ (OpenImagingLab/FlashVSR_Plus, Apache-2.0) runs from its own checkout, by default `D:\dtaddis\flashvsr-plus` (`VUZE_FLASHVSR_PLUS_REPO`), with a `.venv` there (`VUZE_FLASHVSR_PLUS_PYTHON`) and the turbo weights from `ruchangyao/FlashVSR_plus` in `ckpts/turbo/` plus `ckpts/TCDecoder.ckpt`. Setup on Windows: Python 3.12 venv, `torch==2.11.0` (cu128), `triton-windows>=3.7,<3.8`, `einops imageio imageio-ffmpeg numpy opencv-python-headless Pillow safetensors tqdm`, then `uv pip install --no-deps -e operators/flashvsr_attn -e .` (`--no-deps` because the attention package asks for `triton`, which has no Windows wheel; `triton-windows` provides it).
 
 Tuning knobs for experiments (environment variables):
 - `VUZE_QK`: how strongly lens-edge quality beats ray proximity (default 3).

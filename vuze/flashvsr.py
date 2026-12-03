@@ -10,9 +10,13 @@ one shared centre ray for both eyes (no stereo rivalry from independently invent
 along by the motion-compensated detail recursion, and its low frequencies are removed so a model colour
 shift cannot tint the result.
 
-Settings (environment):
-  VUZE_FLASHVSR_PYTHON   python.exe of the FlashVSR environment
-  VUZE_FLASHVSR_COMFY    ComfyUI folder holding models/FlashVSR-v1.1 and the FlashVSR custom node
+Two backends, each in its own Python environment (settings via environment variables):
+  FlashVSR+ (OpenImagingLab/FlashVSR_Plus, hybrid attention, untiled lenses)
+    VUZE_FLASHVSR_PLUS_PYTHON   python.exe of its environment (default <repo>/.venv)
+    VUZE_FLASHVSR_PLUS_REPO     repository root with ckpts/turbo, ckpts/TCDecoder.ckpt
+  FlashVSR v1.1 via the ComfyUI node (ComfyUI-FlashVSR_Ultra_Fast)
+    VUZE_FLASHVSR_PYTHON        python.exe of the ComfyUI environment
+    VUZE_FLASHVSR_COMFY         ComfyUI folder holding models/FlashVSR-v1.1 and the custom node
 """
 from __future__ import annotations
 
@@ -36,12 +40,16 @@ ROOT = Path(__file__).resolve().parents[1]
 CACHE = ROOT / "work" / "sr_cache"
 PY = Path(os.environ.get("VUZE_FLASHVSR_PYTHON", r"D:\dtaddis\ai-remaster-pipeline\.venv\Scripts\python.exe"))
 COMFY = Path(os.environ.get("VUZE_FLASHVSR_COMFY", r"D:\dtaddis\ai-remaster-pipeline\tools\comfyui"))
+PLUS_REPO = Path(os.environ.get("VUZE_FLASHVSR_PLUS_REPO", r"D:\dtaddis\flashvsr-plus"))
+PLUS_PY = Path(os.environ.get("VUZE_FLASHVSR_PLUS_PYTHON", str(PLUS_REPO / ".venv" / "Scripts" / "python.exe")))
 WORKER = Path(__file__).with_name("fvsr_worker.py")
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 # id -> worker settings. All store 2x (the stitcher's detail scale; 3840/eye VR180 needs ~2.2x of the
 # lens resolution, so 4x would be thrown away).
 PRESETS = {
+    "flashvsr-plus-x2": {"label": "FlashVSR+ turbo · 2x", "backend": "flashvsr-plus", "mode": "turbo", "scale": 2,
+                         "cost": 0.85},
     "flashvsr-x2": {"label": "FlashVSR v1.1 · 2x", "model": "FlashVSR-v1.1", "mode": "tiny", "scale": 2,
                     "cost": 1.2},
     "flashvsr-x4": {"label": "FlashVSR v1.1 · 4x→2x (most detail, ~4x slower)", "model": "FlashVSR-v1.1",
@@ -49,21 +57,30 @@ PRESETS = {
     "flashvsr-full-x2": {"label": "FlashVSR v1.1 full decoder · 2x (slow)", "model": "FlashVSR-v1.1",
                          "mode": "full", "scale": 2, "cost": 4.5},
 }
-DEFAULT = "flashvsr-x2"
+PREFERRED = ["flashvsr-plus-x2", "flashvsr-x2"]   # default: the first one installed
+DEFAULT = PREFERRED[0]
 
 
 def is_flashvsr(name: str | None) -> bool:
     return bool(name) and name in PRESETS
 
 
+def _installed(p: dict) -> bool:
+    if p.get("backend") == "flashvsr-plus":
+        return (PLUS_PY.exists() and (PLUS_REPO / "ckpts" / p["mode"] / "dit.safetensors").exists()
+                and (PLUS_REPO / "ckpts" / "TCDecoder.ckpt").exists())
+    return (PY.exists() and (COMFY / "custom_nodes" / "ComfyUI-FlashVSR_Ultra_Fast").exists()
+            and (COMFY / "models" / p["model"] / "diffusion_pytorch_model_streaming_dmd.safetensors").exists())
+
+
+def default() -> str | None:
+    """The preferred FlashVSR preset that is installed, or None."""
+    return next((k for k in PREFERRED if _installed(PRESETS[k])), None)
+
+
 def available() -> list[dict]:
-    if not (PY.exists() and (COMFY / "custom_nodes" / "ComfyUI-FlashVSR_Ultra_Fast").exists()):
-        return []
-    out = []
-    for k, p in PRESETS.items():
-        if (COMFY / "models" / p["model"] / "diffusion_pytorch_model_streaming_dmd.safetensors").exists():
-            out.append({"id": k, "label": p["label"], "video": True, "cost": p["cost"]})
-    return out
+    return [{"id": k, "label": p["label"], "video": True, "cost": p["cost"]}
+            for k, p in PRESETS.items() if _installed(p)]
 
 
 class _TileReader:
@@ -149,14 +166,19 @@ class FlashVSRSource:
         base = 0
         t0 = time.time()
         for s, tl in jobs:
-            cmd = [str(PY), str(WORKER), "--comfy", str(COMFY), "--model", self.p["model"], "--mode", self.p["mode"],
-                   "--ffmpeg", tool("ffmpeg"), "--video", self.video, "--stream", str(s),
+            if self.p.get("backend") == "flashvsr-plus":
+                py, cwd = PLUS_PY, PLUS_REPO
+                head = [str(py), str(WORKER), "--backend", "flashvsr-plus", "--repo", str(PLUS_REPO)]
+            else:
+                py, cwd = PY, COMFY
+                head = [str(py), str(WORKER), "--comfy", str(COMFY), "--model", self.p["model"]]
+            cmd = head + ["--mode", self.p["mode"], "--ffmpeg", tool("ffmpeg"), "--video", self.video, "--stream", str(s),
                    "--tiles", ",".join(f"{r}{c}" for r, c in tl), "--start", f"{self.start:.6f}",
                    "--frames", str(self.frames), "--fps", self.fps, "--width", str(self.width),
                    "--height", str(self.height), "--scale", str(self.p["scale"]), "--out-scale", str(self.SCALE),
                    "--chunk", str(self.chunk), "--out", str(self.dir / f"s{s}")]
             env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
-            proc = subprocess.Popen(cmd, cwd=str(COMFY), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            proc = subprocess.Popen(cmd, cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     env=env, creationflags=NO_WINDOW, text=True, errors="replace")
             tail: list[str] = []
             first_done = None

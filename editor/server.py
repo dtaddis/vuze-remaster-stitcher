@@ -113,13 +113,13 @@ def preview_calib(c: Clip) -> str:
     return str(refined) if (c.calib_source != "own" and refined.exists()) else c.calib
 
 
-SETTINGS_VERSION = 2         # 2: FlashVSR became the default upscaler
+SETTINGS_VERSION = 3         # 2: FlashVSR became the default upscaler; 3: FlashVSR+ did
 
 
 def default_sr_model() -> str | None:
-    fv = flashvsr.available()
-    if any(m["id"] == flashvsr.DEFAULT for m in fv):
-        return flashvsr.DEFAULT
+    fv = flashvsr.default()
+    if fv:
+        return fv
     sr = available_models()
     return sr[0]["id"] if sr else None
 
@@ -135,7 +135,8 @@ def default_settings() -> dict:
 def clip_settings(cid: str) -> dict:
     s = default_settings()
     saved = load_json(PROJECTS / f"{cid}.json", {})
-    if saved.get("settings_version", 1) < 2:          # saved before FlashVSR existed: take the new default
+    v = saved.get("settings_version", 1)
+    if v < 2 or (v < 3 and saved.get("sr_model") == "flashvsr-x2"):   # saved under an older default: take the new one
         saved.pop("sr_model", None)
     s.update({k: v for k, v in saved.items() if k in SETTING_KEYS})
     return s
