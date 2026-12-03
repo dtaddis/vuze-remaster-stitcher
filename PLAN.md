@@ -1,0 +1,63 @@
+# Vuze 3D 360 remaster: plan
+
+## What the footage is (verified on HET_0001)
+
+| Item | Detail |
+|---|---|
+| Container | 2 × H.264 High, 3200×2176, 29.97 fps, ~60 Mbps each, 8-bit 4:2:0, plus 2 AAC tracks |
+| Tiles | Each stream holds 2×2 tiles of 1600×1088. Each tile is stored rotated; turning it 90° CCW gives the upright 1088×1600 image the calibration uses |
+| Tile → camera | stream 0: top row = cams 7 (L col) / 6 (R col), bottom = 5 / 4. stream 1: top = 3 / 2, bottom = 1 / 0. Found with `tools/probe_layout.py` |
+| Calibration `VUZ*.yml` | Per-camera Kannala–Brandt fisheye with f ≈ 545 px/rad and an image circle of about 190°. `R` maps camera to world (x right, y down, z forward). Lens centres sit on a 65 mm-radius square, ~60 mm apart within each pair |
+| Pairs | (0,1) faces 0°, (2,3) faces −90°, (4,5) faces 180°, (6,7) faces +90°. **Odd cameras = left eye** (checked by measured parallax and by text not being mirrored) |
+| `HET_*.CSV` | Per frame: per-sensor AWB gains, ISO and shutter, plus IMU data (accelerometer, gyro, magnetometer) |
+
+**Native resolution:** 545 px/rad works out to about **3.4K across 360° per eye**, so the old 4K exports were already slightly upsampled. With 2× super-resolution we can justify about **6.8K per eye** (an "8K" over-under 360), or about 6K × 6K per eye for VR180.
+
+## Can we beat Mistika? Yes, by fixing the real Vuze problem
+
+Mistika VR hides seams with optical flow between neighbouring cameras. But the Vuze's deeper flaw is that its 4 stereo pairs are 90° apart. Facing a pair's axis, stereo is correct. Around ±45°, each eye blends cameras ~90 mm apart, so the stereo baseline rotates the wrong way. Parallax there is inconsistent and can even reverse. The baseline stitch in this repo shows exactly this: parallax looks right on each pair's axis and comes out reversed between pairs.
+
+Our approach is **depth-based omnidirectional stereo (ODS) synthesis**:
+
+1. **Metric depth per pair.** Rectify each pair and run a modern learned stereo network (FoundationStereo / RAFT-Stereo class). The baseline is known, so the depth comes out in real units.
+2. **Cross-pair depth.** Adjacent pairs overlap by about 90° (for example cam 1 and cam 2), so triangulate there too. Fuse everything into a 360° depth panorama per frame. Use a video-depth model as a prior for temporal stability, scaled to match the metric stereo depth.
+3. **ODS rendering.** For every output pixel and eye, cast the ray from the correct point on the IPD circle and intersect it with the depth panorama. Reproject into the best 2–3 source cameras and blend by visibility and viewing angle. This gives correct stereo in every direction, adjustable IPD, careful near-field handling and a smooth fade to mono at the poles.
+4. **Residual seam flow.** After the geometric warp, apply small Mistika-style flow corrections only where they're still needed.
+5. **Calibration refinement.** Start from the factory YAML and refine it with bundle adjustment on feature matches from each shoot.
+6. **Colour.** Undo per-sensor AWB drift using the CSV gains, add a vignetting model, match gain across overlaps, and match colour between the left and right eyes.
+7. **IMU.** Level the horizon and optionally add rotational stabilisation. This only rotates the output rays, so it costs no extra resampling.
+
+## Upscaling: before or after stitching? **Before, plus a stereo-consistency pass**
+
+**Why before stitching:**
+
+- Stitching resamples and blends. Super-resolution models work best on native, un-resampled pixels, where H.264 block artifacts and sensor noise look the way the models were trained to expect. After stitching, those artifacts are warped differently in every region, the poles are smeared and seams are blended.
+- Depth and flow estimation get cleaner, sharper input.
+- There's only one resample (upscaled source → output) instead of two.
+- It's about 3× cheaper. Before stitching it's 8 × 1600×1088 ≈ 14 MP per frame; after, it would be 2 × 6.8K×3.4K ≈ 46 MP.
+
+**Keeping the stereo consistent.** If each eye is upscaled independently, especially with generative models or Topaz, the two eyes get different invented detail. That causes shimmer and binocular rivalry. The fix has three parts:
+
+1. **Temporal (video) super-resolution** per view, so each view stays stable over time. Candidates are BasicVSR++/RealBasicVSR-class models, or Topaz Video, which is installed and works as a baseline.
+2. **Stereo detail harmonisation.**
+   - Split each upscaled view into a *base* layer (what plain bicubic upscaling would give) and a *detail* layer (upscaled minus base).
+   - Warp each eye's detail into the other eye using disparity.
+   - Where the left-right check passes, use one shared detail layer. Where there's occlusion, each eye keeps its own detail.
+   - The result: invented texture is identical in both eyes and sits at the correct depth.
+
+   The same transfer also covers the overlaps between adjacent pairs, because ODS rendering samples several cameras per pixel.
+3. **Alternative to evaluate:** stereo super-resolution networks with cross-view attention, such as NAFSSR. They're consistent by design, but the gains are modest.
+
+## Pipeline order
+
+decode (to float) → deblock/denoise + temporal 2× SR per view → stereo detail harmonisation → colour correction → depth (estimated at native resolution, then upsampled) → ODS render to **360 over-under** or **VR180 side-by-side** → encode (HEVC 10-bit NVENC, or a ProRes intermediate) + spatial-media metadata + audio
+
+## Milestones
+
+- **M0 (done):** decode, tile layout, calibration loader, fisheye model and a baseline per-eye stitch. 360 over-under and VR180 side-by-side from a single frame (`tools/stitch_frame.py`).
+- **M1 (done):** video pipeline. NVDEC decode → PyTorch `grid_sample` stitch → 10-bit HEVC/AV1 via NVENC, with audio and st3d/sv3d metadata. Runs at about 20 fps for 7680×3840.
+- **M1.5 (done, brought forward):** web editor (`uv run python -m editor`). Library scan, a 360 proxy, aiming the VR180 direction (yaw/pitch/roll) by click or drag, in/out trim, a stereo/anaglyph/headset preview and a render queue.
+- **M2:** colour, vignetting and WB from the CSV; horizon levelling from the IMU.
+- **M3:** depth estimation + ODS renderer (the "beat Mistika" step). A/B against the baseline and the existing `RenderedMistika` outputs.
+- **M4:** upscaling + stereo harmonisation. Compare Topaz with open models.
+- **M5:** further editor features: keyframed direction over time, IPD, before/after comparison, batch rendering.

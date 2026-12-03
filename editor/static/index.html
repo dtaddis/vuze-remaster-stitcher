@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Vuze Remaster Editor</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>Vuze Remaster</h1>
+  <div class="clip-title" id="clipTitle">No clip selected</div>
+  <div class="spacer"></div>
+  <button id="settingsBtn" class="ghost" title="Library folders and output folder">Folders…</button>
+</header>
+
+<main>
+  <aside id="library">
+    <div class="lib-head">
+      <input id="filter" placeholder="Filter clips…">
+      <button id="rescan" class="ghost" title="Rescan library folders">↻</button>
+    </div>
+    <div id="clipList" class="clip-list"><div class="empty">Scanning…</div></div>
+  </aside>
+
+  <section id="workspace">
+    <div class="views">
+      <div class="view">
+        <div class="view-head">
+          <span>360° source <small>click or drag to aim</small></span>
+          <div class="seg" id="panoEye">
+            <button data-v="0" class="on">L</button><button data-v="1">R</button><button data-v="2">Anaglyph</button>
+          </div>
+        </div>
+        <div class="canvas-wrap pano-wrap"><canvas id="pano"></canvas><div class="overlay-msg" id="panoMsg"></div></div>
+      </div>
+      <div class="view">
+        <div class="view-head">
+          <span id="outLabel">VR180 output</span>
+          <div class="seg" id="outMode">
+            <button data-v="frame" class="on">Frame</button><button data-v="sbs">Both eyes</button><button data-v="ana">Anaglyph</button><button data-v="look">Headset</button>
+          </div>
+        </div>
+        <div class="canvas-wrap out-wrap"><canvas id="out"></canvas></div>
+      </div>
+    </div>
+
+    <div class="transport">
+      <button id="play" class="icon" title="Play/pause (Space)">▶</button>
+      <span class="time" id="timeNow">0:00.00</span>
+      <div class="track" id="track">
+        <div class="range" id="trackRange"></div>
+        <div class="handle in" id="hIn" title="In point (I)"></div>
+        <div class="handle out" id="hOut" title="Out point (O)"></div>
+        <div class="playhead" id="playhead"></div>
+      </div>
+      <span class="time" id="timeDur">0:00.00</span>
+      <button id="setIn" class="ghost small" title="Set in point (I)">In</button>
+      <button id="setOut" class="ghost small" title="Set out point (O)">Out</button>
+      <button id="clearIO" class="ghost small" title="Clear in/out">Clear</button>
+      <button id="mute" class="ghost small" title="Toggle audio">🔇</button>
+    </div>
+  </section>
+
+  <aside id="inspector">
+    <h2>Output</h2>
+    <div class="seg wide" id="fmt">
+      <button data-v="180" class="on">VR180 · side-by-side</button><button data-v="360">360 · over-under</button>
+    </div>
+
+    <h2>Direction</h2>
+    <label class="row"><span>Yaw</span><input type="range" id="yawR" min="-180" max="180" step="0.5"><input type="number" id="yaw" step="0.5"></label>
+    <label class="row"><span>Pitch</span><input type="range" id="pitchR" min="-90" max="90" step="0.5"><input type="number" id="pitch" step="0.5"></label>
+    <label class="row"><span>Roll</span><input type="range" id="rollR" min="-45" max="45" step="0.1"><input type="number" id="roll" step="0.1"></label>
+    <div class="btns">
+      <button class="ghost small" id="snapPair" title="Aim at the nearest lens-pair axis (best stereo)">Snap to lens pair</button>
+      <button class="ghost small" id="levelBtn" title="Reset pitch and roll">Level</button>
+    </div>
+    <p class="hint">Stereo is best looking straight down a lens-pair axis (0°, ±90°, 180°); between pairs the basic stitch's stereo is weaker.</p>
+
+    <h2>Range</h2>
+    <div class="kv"><span>In</span><b id="inLbl">start</b></div>
+    <div class="kv"><span>Out</span><b id="outLbl">end</b></div>
+    <div class="kv"><span>Length</span><b id="lenLbl">–</b></div>
+
+    <h2>Encoding</h2>
+    <label class="row"><span>Per eye</span><select id="eyeWidth"></select></label>
+    <div class="kv"><span>Frame</span><b id="frameLbl">–</b></div>
+    <label class="row"><span>Quality</span><input type="range" id="cq" min="12" max="30" step="1"><b id="cqLbl"></b></label>
+    <label class="row"><span>Codec</span><select id="codec"><option value="hevc">HEVC 10-bit</option><option value="av1">AV1 10-bit</option></select></label>
+
+    <div class="render-btns">
+      <button id="renderBtn" class="primary">Render</button>
+    </div>
+
+    <h2>Jobs</h2>
+    <div id="jobs" class="jobs"><div class="empty">No jobs yet</div></div>
+  </aside>
+</main>
+
+<dialog id="folders">
+  <form method="dialog">
+    <h2>Folders</h2>
+    <label>Library folders (one per line; scanned for Vuze clips)<textarea id="rootsIn" rows="4"></textarea></label>
+    <label>Output folder<input id="outDirIn"></label>
+    <div class="btns"><button value="cancel" class="ghost">Cancel</button><button value="ok" class="primary" id="foldersOk">Save &amp; rescan</button></div>
+  </form>
+</dialog>
+
+<script src="gl.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,136 @@
+"""Streaming decode (NVDEC via ffmpeg) and encode (NVENC via ffmpeg) through pipes."""
+from __future__ import annotations
+
+import queue
+import subprocess
+import threading
+from pathlib import Path
+
+from .ffmpeg import tool
+
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+class StreamReader:
+    """Decodes one video stream of a file to raw NV12 frames, on a background thread."""
+
+    def __init__(self, path: str | Path, stream: int, width: int, height: int,
+                 start: float = 0.0, duration: float | None = None, hwaccel: bool = True, prefetch: int = 6):
+        self.frame_bytes = width * height * 3 // 2
+        cmd = [tool("ffmpeg"), "-v", "error", "-nostdin"]
+        if hwaccel:
+            cmd += ["-hwaccel", "cuda"]
+        if start > 0:
+            cmd += ["-ss", f"{start:.6f}"]
+        cmd += ["-i", str(path)]
+        if duration is not None:
+            cmd += ["-t", f"{duration:.6f}"]
+        cmd += ["-map", f"0:v:{stream}", "-f", "rawvideo", "-pix_fmt", "nv12", "-"]
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                     bufsize=self.frame_bytes * 2, creationflags=_NO_WINDOW)
+        self.q: queue.Queue = queue.Queue(maxsize=prefetch)
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        try:
+            while True:
+                buf = self.proc.stdout.read(self.frame_bytes)
+                if not buf or len(buf) < self.frame_bytes:
+                    break
+                self.q.put(buf)
+        finally:
+            self.q.put(None)
+
+    def read(self) -> bytes | None:
+        return self.q.get()
+
+    def close(self):
+        if self.proc.poll() is None:
+            self.proc.kill()
+        self.proc.wait()
+
+
+class Encoder:
+    """Encodes raw NV12/P010 frames written from Python, muxing audio from the source file."""
+
+    def __init__(self, out: str | Path, width: int, height: int, fps_num: int, fps_den: int,
+                 codec: str = "hevc", bits: int = 10, cq: int = 18, preset: str = "p6",
+                 audio_src: str | Path | None = None, audio_stream: int = 0,
+                 audio_start: float = 0.0, duration: float | None = None, gop: int | None = None):
+        pix_in = "nv12" if bits == 8 else "p010le"
+        cmd = [tool("ffmpeg"), "-v", "error", "-y", "-nostdin",
+               "-f", "rawvideo", "-pix_fmt", pix_in, "-s", f"{width}x{height}",
+               "-framerate", f"{fps_num}/{fps_den}", "-i", "-"]
+        if audio_src is not None:
+            if audio_start > 0:
+                cmd += ["-ss", f"{audio_start:.6f}"]
+            cmd += ["-i", str(audio_src)]
+        cmd += ["-map", "0:v"]
+        if audio_src is not None:
+            cmd += ["-map", f"1:a:{audio_stream}?", "-c:a", "aac", "-b:a", "256k"]
+            if duration is not None:
+                cmd += ["-t", f"{duration:.6f}"]
+        if codec == "hevc":
+            cmd += ["-c:v", "hevc_nvenc", "-profile:v", "main10" if bits == 10 else "main", "-tag:v", "hvc1"]
+        elif codec == "h264":
+            if bits != 8:
+                raise ValueError("h264 path is 8-bit only")
+            cmd += ["-c:v", "h264_nvenc", "-profile:v", "high"]
+        elif codec == "av1":
+            cmd += ["-c:v", "av1_nvenc"]
+        else:
+            raise ValueError(codec)
+        cmd += ["-preset", preset, "-tune", "hq", "-rc", "vbr", "-cq", str(cq), "-b:v", "0",
+                "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]
+        if gop:
+            cmd += ["-g", str(gop)]
+        cmd += [str(out)]
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=_NO_WINDOW)
+        self.q: queue.Queue = queue.Queue(maxsize=4)
+        self.error: str | None = None
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        try:
+            while True:
+                buf = self.q.get()
+                if buf is None:
+                    break
+                self.proc.stdin.write(buf)
+        except (BrokenPipeError, OSError) as e:
+            self.error = str(e)
+        finally:
+            try:
+                self.proc.stdin.close()
+            except OSError:
+                pass
+
+    def write(self, buf: bytes):
+        if self.error:
+            raise RuntimeError(f"encoder failed: {self.error}: {self.stderr()}")
+        self.q.put(buf)
+
+    def stderr(self) -> str:
+        try:
+            return self.proc.stderr.read().decode(errors="replace") if self.proc.poll() is not None else ""
+        except Exception:
+            return ""
+
+    def close(self) -> int:
+        self.q.put(None)
+        self.thread.join()
+        err = self.proc.stderr.read().decode(errors="replace")
+        rc = self.proc.wait()
+        if rc != 0:
+            raise RuntimeError(f"ffmpeg encoder exited {rc}: {err.strip()}")
+        return rc
+
+    def abort(self):
+        try:
+            self.q.put_nowait(None)
+        except queue.Full:
+            pass
+        if self.proc.poll() is None:
+            self.proc.kill()
