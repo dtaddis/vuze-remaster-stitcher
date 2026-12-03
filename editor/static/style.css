@@ -96,7 +96,7 @@ label.check { display: flex; gap: 8px; align-items: center; margin: 6px 0; color
 #hqOpts.off { opacity: .4; pointer-events: none; }
 #stillDlg { width: 96vw; height: 94vh; max-width: none; max-height: none; padding: 0; display: none; flex-direction: column; }
 #stillDlg[open] { display: flex; }
-.still-bar { display: flex; gap: 12px; align-items: center; padding: 8px 12px; border-bottom: 1px solid var(--line); }
+.still-bar { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; padding: 8px 12px; border-bottom: 1px solid var(--line); }
 .still-bar .grow { flex: 1; }
 .dim { color: var(--dim); font-size: 12px; }
 .still-view { flex: 1; overflow: auto; background: #000; cursor: zoom-out; position: relative; }

@@ -62,6 +62,7 @@ class Upscaler:
         self.model = desc.model.to(DEV).eval()
         if self.half:
             self.model = self.model.half()
+        self.model = self.model.to(memory_format=torch.channels_last)   # ~2x faster convs on tensor cores
         self.tile, self.overlap = tile, overlap
         self.multiple = getattr(desc, "size_requirements", None)
 
@@ -104,18 +105,23 @@ TILE_W, TILE_H = 1600, 1088
 
 
 @torch.no_grad()
-def upscale_stream_detail(up: Upscaler, stream: torch.Tensor) -> torch.Tensor:
-    """stream (3,2H,2W) holding a 2x2 grid of tiles -> detail layer (SR - bicubic) at scale s, same grid layout."""
+def upscale_stream_detail(up: Upscaler, stream: torch.Tensor, tiles=None) -> torch.Tensor:
+    """stream (3,2H,2W) holding a 2x2 grid of tiles -> detail layer (SR - bicubic) at scale s, same grid layout.
+    tiles: optional (row, col) tiles to process (the others get zero detail), e.g. only the lenses that
+    contribute to a VR180 view."""
     s = up.scale
-    tiles = torch.stack([stream[:, r * TILE_H:(r + 1) * TILE_H, c * TILE_W:(c + 1) * TILE_W]
-                         for r in range(2) for c in range(2)])
-    x = tiles.half() if up.half else tiles
+    tiles = [(r, c) for r in range(2) for c in range(2)] if tiles is None else sorted(tiles)
+    out = torch.zeros((3, 2 * TILE_H * s, 2 * TILE_W * s), device=DEV)
+    if not tiles:
+        return out
+    src = torch.stack([stream[:, r * TILE_H:(r + 1) * TILE_H, c * TILE_W:(c + 1) * TILE_W] for r, c in tiles])
+    x = src.half() if up.half else src
     x = x.contiguous(memory_format=torch.channels_last)
-    sr = up.model(x).float().clamp_(0, 1)
-    base = F.interpolate(tiles, scale_factor=s, mode="bicubic", align_corners=False)
+    with torch.backends.cudnn.flags(enabled=True, benchmark=True):     # fixed tile shapes: autotune once
+        sr = up.model(x).float().clamp_(0, 1)
+    base = F.interpolate(src, scale_factor=s, mode="bicubic", align_corners=False)
     det = sr - base
-    out = torch.empty((3, 2 * TILE_H * s, 2 * TILE_W * s), device=DEV)
-    for i, (r, c) in enumerate([(0, 0), (0, 1), (1, 0), (1, 1)]):
+    for i, (r, c) in enumerate(tiles):
         out[:, r * TILE_H * s:(r + 1) * TILE_H * s, c * TILE_W * s:(c + 1) * TILE_W * s] = det[i]
     return out
 

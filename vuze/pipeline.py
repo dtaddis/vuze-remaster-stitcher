@@ -149,7 +149,7 @@ def make_stitcher(rig, s: RenderSettings):
         size, lon = (s.eye_width, s.eye_width // 2), None
     if s.stitch == "hq":
         from .hq import HQStitcher
-        return HQStitcher(rig, *size, view, lon, s.hq_options())
+        return HQStitcher(rig, *size, view, lon or (-math.pi, math.pi), s.hq_options())
     st = GpuStitcher(rig, *size, EYES, view, **({"lon_range": lon} if lon else {}))
     return lambda streams: (st.render(streams, "L"), st.render(streams, "R"))
 
@@ -169,6 +169,9 @@ def render(clip_video: str, calib: str, out_path: str | Path, s: RenderSettings,
 
     rig = load_rig(calib, LAYOUT)
     w, h = s.out_size()
+    with GPU_LOCK:                                    # free the editor's cached still stitchers
+        _STILL_CACHE.clear()
+        torch.cuda.empty_cache()
     st = make_stitcher(rig, s)
 
     out_path = Path(out_path)
@@ -237,9 +240,20 @@ def still(clip_video: str, calib: str, t: float, s: RenderSettings) -> tuple[tor
         raise ValueError(f"could not decode a frame at {t:.2f}s")
     with GPU_LOCK:
         streams = [nv12_to_rgb(torch.frombuffer(b, dtype=torch.uint8).to(DEV), fw, fh) for b in bufs]
-        L, R = make_stitcher(load_rig(calib, LAYOUT), s)(streams)
+        key = (calib, s.mode, s.eye_width, s.yaw, s.pitch, s.roll, s.stitch, s.ipd_mm, s.flow_refine, s.sr_model, s.sr_strength)
+        st = _STILL_CACHE.get(key)
+        if st is None:
+            for k in [k for k in _STILL_CACHE if k[6] == s.stitch]:   # keep one per stitch kind (A/B)
+                del _STILL_CACHE[k]
+            st = _STILL_CACHE[key] = make_stitcher(load_rig(calib, LAYOUT), s)
+        elif hasattr(st, "reset"):
+            st.reset()
+        L, R = st(streams)
         torch.cuda.synchronize()
     return L, R
+
+
+_STILL_CACHE: dict = {}
 
 
 def proxy_settings() -> RenderSettings:

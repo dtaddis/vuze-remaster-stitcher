@@ -29,6 +29,7 @@ class OdsRenderer:
                  pole_fade=(50.0, 85.0), chunk_rows: int = 512, occlusion: bool = True):
         self.rig, self.width, self.height = rig, width, height
         self.occlusion = occlusion
+        self.used: set[int] = set()        # cameras that contributed to any render so far
         # off-axis falloff: lens sharpness and colour fall off strongly towards the fisheye edge
         tf = os.environ.get("VUZE_THETA", "60,90").split(",")
         self.theta_fade = (math.radians(float(tf[0])), math.radians(float(tf[1])))
@@ -74,18 +75,32 @@ class OdsRenderer:
             d, o, r = self._rays(rows, eye)
             t = self._intersect(inv, o, d)
             P = o + d * t[..., None]
-            for ci, img, w in self._samples(streams, P, o, d, photometric):
+            shp = P.shape[:2]
+            e_num, e_det, e_w = torch.zeros((3,) + shp, device=DEV), torch.zeros((3,) + shp, device=DEV), torch.zeros(shp, device=DEV)
+            for ci, img, w, dimg in self._samples(streams, P, o, d, photometric, extra=detail if det is not None else None):
                 if ci not in imgs:
                     imgs[ci] = torch.zeros((3, H, W), device=DEV)
                     ws[ci] = torch.zeros((H, W), device=DEV)
                 imgs[ci][:, rows] = img
                 ws[ci][rows] = w
+                e_num += img * w; e_w += w
+                if dimg is not None:
+                    e_det += dimg * w
             if det is not None:
+                # Detail shared by both eyes: from the cameras nearest the *centre* ray through the 3D point,
+                # so invented texture is identical in L and R and sits at the right depth. Where the centre
+                # view disagrees with what this eye sees (depth edges, where a slightly wrong depth would put
+                # the centre cameras on the other side of a silhouette) use this eye's own, aligned detail.
                 dc = P / P.norm(dim=-1, keepdim=True)
-                acc = torch.zeros((3,) + P.shape[:2], device=DEV); wsum = torch.zeros(P.shape[:2], device=DEV)
-                for ci, img, w in self._samples(detail, P, torch.zeros_like(P), dc, photometric, sigma=self.sigma * 0.6):
-                    acc += img * w; wsum += w
-                det[:, rows] = acc / wsum.clamp(min=1e-6)
+                c_num, c_det, c_w = torch.zeros((3,) + shp, device=DEV), torch.zeros((3,) + shp, device=DEV), torch.zeros(shp, device=DEV)
+                for ci, img, w, dimg in self._samples(streams, P, torch.zeros_like(P), dc, photometric,
+                                                      sigma=self.sigma * 0.6, extra=detail):
+                    c_num += img * w; c_det += dimg * w; c_w += w
+                ew, cw = e_w.clamp(min=1e-6), c_w.clamp(min=1e-6)
+                diff = ((e_num / ew - c_num / cw).abs().amax(0))[None, None]
+                diff = F.max_pool2d(diff, 5, 1, 2)[0, 0]                  # be conservative right at the edge
+                g = torch.exp(-(diff / 0.035) ** 2)
+                det[:, rows] = g * (c_det / cw) + (1 - g) * (e_det / ew)
         keys = sorted(imgs)
         if getattr(self, "keep_debug", False):
             self.debug = {**getattr(self, "debug", {}), eye: {"imgs": imgs, "ws": ws}}
@@ -241,8 +256,9 @@ class OdsRenderer:
         rel = (nearest - dist) / dist             # < 0: something nearer than the point is in the way
         return _smoothstep(-0.25, -0.08, rel)
 
-    def _samples(self, streams, P, o, d, photometric=None, sigma=None):
-        """Yield (camera index, colour (3,h,w), weight (h,w)) for every camera that contributes.
+    def _samples(self, streams, P, o, d, photometric=None, sigma=None, extra=None, track=True):
+        """Yield (camera index, colour (3,h,w), weight (h,w), extra colour or None) for every camera that
+        contributes; extra: optional second set of per-stream images (SR detail) sampled at the same points.
         Weights favour cameras whose centre lies close to the eye ray (little parallax error). Distances are
         taken relative to the closest camera that actually sees the point (in its image circle, not
         occluded), so coverage never vanishes just because the ideal camera can't see it."""
@@ -254,7 +270,9 @@ class OdsRenderer:
             ray = P - C
             rn = ray.norm(dim=-1)
             gx, gy, theta, valid, edge = project_dirs(self.rig, cam, ray / rn[..., None], with_edge=True)
-            e = valid * _smoothstep(self.theta_fade[1], self.theta_fade[0], theta) ** 2 * _smoothstep(0.0, 60.0, edge)
+            q = torch.maximum(_smoothstep(self.theta_fade[1], self.theta_fade[0], theta) ** 2,
+                              0.02 * _smoothstep(math.radians(103), math.radians(92), theta))   # last resort near the poles
+            e = valid * q * _smoothstep(0.0, 40.0, edge)
             if e.max() < 1e-4:
                 continue
             e = e * (0.002 + 0.998 * self._visibility(cam, gx, gy, rn))   # occluded cameras: last resort only
@@ -271,12 +289,23 @@ class OdsRenderer:
             w = torch.exp(-((cost - best) / s2).clamp(max=60)) * (e > 0)
             if w.max() < 1e-4:
                 continue
-            img = F.grid_sample(streams[cam.stream][None], to_grid(gx, gy)[None], mode="bicubic",
-                                padding_mode="border", align_corners=False)[0]
+            if track:
+                self.used.add(cam.idx)
+            grid = to_grid(gx, gy)[None]
+            img = F.grid_sample(streams[cam.stream][None], grid, mode="bicubic", padding_mode="border", align_corners=False)[0]
+            ext = None
+            if extra is not None:
+                ext = F.grid_sample(extra[cam.stream][None], grid, mode="bicubic", padding_mode="border", align_corners=False)[0]
             if photometric is not None:
-                img = img * photometric.correction(cam.idx, theta.clamp(max=math.radians(100)))
-            img = torch.where(w[None] > 0, img, torch.zeros_like(img))   # no stray values outside coverage
-            yield cam.idx, img, w
+                corr = photometric.correction(cam.idx, theta.clamp(max=math.radians(100)))
+                img = img * corr
+                if ext is not None:
+                    ext = ext * corr
+            keep = w[None] > 0
+            img = torch.where(keep, img, torch.zeros_like(img))   # no stray values outside coverage
+            if ext is not None:
+                ext = torch.where(keep, ext, torch.zeros_like(ext))
+            yield cam.idx, img, w, ext
 
 
 def _ring_neighbours(rig: Rig) -> set:

@@ -22,7 +22,7 @@ class HQOptions:
     depth_width: int = 2048          # range panorama width
     depth_px_per_deg: float = 6.0    # rectified stereo resolution
     raft_iters: int = 12
-    depth_temporal: float = 0.5      # 0 = off
+    depth_temporal: float = 0.85     # motion-gated smoothing of depth on static parts of the scene (0 = off)
     sr_model: str | None = None      # e.g. "realesrgan-x2"
     sr_strength: float = 0.8
     sr_temporal: float = 0.6
@@ -38,11 +38,24 @@ class HQStitcher:
         self.ods = OdsRenderer(rig, width, height, view, lon_range=lon_range, ipd_mm=opts.ipd_mm, occlusion=opts.occlusion)
         self.centre = OdsRenderer(rig, opts.depth_width, opts.depth_width // 2, ipd_mm=0.0)
         self.pm = Photometric(len(rig.cams))
-        self.depth_ema = TemporalEMA(alpha=opts.depth_temporal) if opts.depth_temporal > 0 else None
+        self.depth_ema = TemporalEMA(alpha=opts.depth_temporal, down=2) if opts.depth_temporal > 0 else None
+        # motion detection for the depth smoothing needs a view that does NOT depend on the estimated depth
+        # (otherwise depth jitter looks like motion and switches the smoothing off): fixed-distance render
+        self.motion_view = OdsRenderer(rig, opts.depth_width // 2, opts.depth_width // 4, ipd_mm=0.0)
+        self.motion_range = torch.full((opts.depth_width // 4, opts.depth_width // 2), 3000.0, device=DEV)
         self.up = get_upscaler(opts.sr_model) if opts.sr_model else None
         self.detail_ema = [TemporalEMA(alpha=opts.sr_temporal, down=8) for _ in range(2)] if opts.sr_temporal > 0 else None
         self.n = 0
         self.last_range = None
+
+    def reset(self):
+        """Forget temporal state (for an unrelated frame, e.g. an editor still at another time)."""
+        self.n = 0
+        self.pm = Photometric(len(self.rig.cams))
+        for e in [self.depth_ema] + (self.detail_ema or []):
+            if e is not None:
+                e.prev = e.prev_guide = None
+        self.ods.used = set()
 
     @torch.no_grad()
     def __call__(self, streams: list[torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
@@ -54,17 +67,24 @@ class HQStitcher:
         guide = self.centre.render(streams, rng, "L", photometric=self.pm)
         rng = depth.refine_range(rng, guide)
         if self.depth_ema is not None:
-            inv = self.depth_ema((1000.0 / rng)[None], guide)[0]
+            mguide = self.motion_view.render(streams, self.motion_range, "L", photometric=self.pm)
+            inv = self.depth_ema((1000.0 / rng)[None], mguide)[0]
             rng = 1000.0 / inv.clamp(min=1e-3)
         self.last_range = rng
         detail = None
         if self.up is not None:
             detail = []
+            # after the first frame, only upscale the lenses that actually feed this view (re-checked
+            # with a full pass whenever colour is refitted, in case depth changes bring others in)
+            full = self.n % o.photometric_every == 0 or not self.ods.used
             for i, s in enumerate(streams):
-                d = upscale_stream_detail(self.up, s)
+                tiles = None if full else {self.rig.cams[c].tile for c in self.ods.used if self.rig.cams[c].stream == i}
+                d = upscale_stream_detail(self.up, s, tiles)
                 if self.detail_ema is not None:
                     d = self.detail_ema[i](d, s)
                 detail.append(d)
+        if self.n % o.photometric_every == 0:
+            self.ods.used = set()
         L = self.ods.render(streams, rng, "L", photometric=self.pm, detail=detail, detail_strength=o.sr_strength, flow_refine=o.flow_refine)
         R = self.ods.render(streams, rng, "R", photometric=self.pm, detail=detail, detail_strength=o.sr_strength, flow_refine=o.flow_refine)
         self.n += 1
