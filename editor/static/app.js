@@ -33,6 +33,8 @@ const S = {
   clips: [], clip: null, info: null, settings: null, fps: 30000 / 1001,
   panoEye: 0, outMode: "frame", look: { yaw: 0, pitch: 0, fov: 100 },
   jobs: [], dirty: true, saveTimer: null,
+  project: null,          // the open named project {id, name, clip_id, settings (as saved)}, or null
+  projects: [], libTab: "clips",
 };
 
 // ------------------------------------------------------------------------------------------
@@ -136,6 +138,7 @@ function setSetting(patch, { save = true, sync = true } = {}) {
   if (!S.settings) return;
   Object.assign(S.settings, patch);
   if (sync) syncInspector();
+  updateProjectBar();
   S.dirty = true;
   if (save) {
     clearTimeout(S.saveTimer);
@@ -162,9 +165,16 @@ function syncInspector() {
   $("#codec").value = st.codec === "av1" ? "av1" : "hevc";
   document.querySelectorAll("#stitchSeg button").forEach(b => b.classList.toggle("on", b.dataset.v === st.stitch));
   $("#hqOpts").classList.toggle("off", st.stitch !== "hq");
+  $("#srOpts").classList.toggle("off", st.stitch !== "hq");
   $("#srModel").value = st.sr_model || "";
   $("#srStrength").value = st.sr_strength; $("#srLbl").textContent = `${Math.round(st.sr_strength * 100)}%`;
   $("#srStrength").disabled = !st.sr_model;
+  const srm = (S.models || []).find(m => m.id === st.sr_model);
+  $("#srHint").textContent = st.stitch !== "hq" ? "Upscaling needs the Depth + flow stitch." :
+    !st.sr_model ? "Off: renders use the lenses' native detail." :
+    srm && srm.video ? "Video upscaler: runs over the trimmed range before stitching (slow; cached, and resumes if paused)." :
+    "Single-frame upscaler: runs on every frame as it is stitched.";
+  $("#stillBtn").disabled = st.stitch !== "hq" || !st.sr_model;
   $("#ipd").value = st.ipd_mm; $("#ipdLbl").textContent = `${st.ipd_mm} mm`;
   $("#flowRefine").checked = !!st.flow_refine;
   const dur = S.info ? S.info.duration : null, a = st.start || 0, b = st.end ?? dur;
@@ -483,6 +493,11 @@ $("#clearIO").addEventListener("click", () => setInOut(0, null));
 $("#mute").addEventListener("click", () => { video.muted = !video.muted; $("#mute").textContent = video.muted ? "🔇" : "🔊"; });
 
 document.addEventListener("keydown", e => {
+  if ((e.ctrlKey || e.metaKey) && (e.key === "s" || e.key === "S")) {
+    e.preventDefault();
+    if (S.settings && !document.querySelector("dialog[open]")) saveProject();
+    return;
+  }
   if (e.target.closest("input, textarea, select") || !S.settings || $("#stillDlg").open) return;
   const step = e.shiftKey ? 1 : 1 / S.fps;
   if (e.code === "Space") { e.preventDefault(); togglePlay(); }
@@ -490,7 +505,7 @@ document.addEventListener("keydown", e => {
   else if (e.key === "ArrowLeft") { pause(); seek(curTime() - step); }
   else if (e.key === "i" || e.key === "I") $("#setIn").click();
   else if (e.key === "o" || e.key === "O") $("#setOut").click();
-  else if (e.key === "s" || e.key === "S") openStill(e.shiftKey ? "n" : "a");
+  else if (e.key === "s" || e.key === "S") { if (e.shiftKey) openStill("n"); else if (!$("#stillBtn").disabled) openStill("a"); }
   else if (e.key === "[") seek(S.settings.start || 0);
   else if (e.key === "]") seek(S.settings.end ?? dur());
 });
@@ -521,18 +536,25 @@ function renderClipList() {
   $("#clipList").innerHTML = html;
 }
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
-$("#filter").addEventListener("input", renderClipList);
+$("#filter").addEventListener("input", () => { renderClipList(); renderProjectList(); });
 $("#rescan").addEventListener("click", () => loadClips(true));
-$("#clipList").addEventListener("click", e => { const el = e.target.closest(".clip"); if (el) openClip(el.dataset.id); });
+$("#clipList").addEventListener("click", e => {
+  const el = e.target.closest(".clip"); if (!el || !confirmLeaveProject()) return;
+  openClip(el.dataset.id);
+});
 
-async function openClip(id) {
+// opts.project: open the clip as this named project (its saved settings replace the clip's current ones)
+async function openClip(id, opts = {}) {
   pause(); P.frameMode = false;
   const c = await api("GET", `/api/clips/${id}`);
-  S.clip = c; S.info = c.info; S.settings = c.settings; S.fps = c.info.fps;
+  S.clip = c; S.info = c.info; S.fps = c.info.fps;
+  S.project = opts.project || null;
+  S.settings = S.project ? { ...c.settings, ...S.project.settings } : c.settings;
+  if (S.project) api("PUT", `/api/clips/${id}/settings`, { ...S.settings }).catch(console.error);
   S.look = { yaw: 0, pitch: 0, fov: 100 };
   $("#clipTitle").textContent = `${c.shoot} / ${c.name} · ${fmtTime(c.info.duration)}`;
-  history.replaceState(null, "", "#" + id);
-  renderClipList(); syncInspector();
+  history.replaceState(null, "", S.project ? "#p=" + S.project.id : "#" + id);
+  renderClipList(); renderProjectList(); syncInspector(); updateProjectBar();
   video.removeAttribute("src"); video.load();
   pano.hasFrame = false;
   showPanoMsg(""); showBanner(null);
@@ -569,7 +591,9 @@ function showPanoMsg(html) { $("#panoMsg").innerHTML = html; }
 $("#renderBtn").addEventListener("click", async () => {
   if (!S.clip) return;
   $("#renderBtn").disabled = true;
-  try { await api("POST", `/api/clips/${S.clip.id}/render`, { ...S.settings }); pollJobs(); }
+  const body = { ...S.settings };
+  if (S.project && S.project.clip_id === S.clip.id) body.project_id = S.project.id;
+  try { await api("POST", `/api/clips/${S.clip.id}/render`, body); pollJobs(); }
   catch (e) { alert(e.message); }
   finally { setTimeout(() => $("#renderBtn").disabled = false, 600); }
 });
@@ -592,7 +616,7 @@ async function pollJobs() {
     }
   }
   const kfBusy = await pollKeyframes();
-  const active = kfBusy || S.jobs.some(j => j.status === "running" || j.status === "queued");
+  const active = kfBusy || S.jobs.some(j => ["running", "queued", "pausing"].includes(j.status));
   pollTimer = setTimeout(pollJobs, active ? 1000 : 5000);
 }
 // how far the open clip's keyframe index has got (timeline clicks within it show a frame at once)
@@ -610,21 +634,150 @@ async function pollKeyframes() {
 function renderJobs() {
   const list = S.jobs.filter(j => j.kind === "render" || j.status === "error");
   if (!list.length) { $("#jobs").innerHTML = `<div class="empty">No jobs yet</div>`; return; }
-  $("#jobs").innerHTML = list.map(j => `
+  const btn = (act, id, label, title = "") => `<button class="ghost small" data-act="${act}" data-id="${id}" title="${title}">${label}</button>`;
+  $("#jobs").innerHTML = list.map(j => {
+    const file = j.output.split(/[\\/]/).pop(), live = j.status === "running" || j.status === "queued";
+    return `
     <div class="job ${j.status}">
-      <div class="top"><span class="title">${esc(j.output.split(/[\\/]/).pop())}</span><span class="badge">${j.status}</span></div>
-      <div class="msg">${esc(j.clip)} · ${esc(j.message || "")}</div>
+      <div class="top"><span class="title">${esc(j.project || file)}</span><span class="badge">${j.status}</span></div>
+      <div class="msg">${j.project ? esc(file) + " · " : ""}${esc(j.clip)} · ${esc(j.message || "")}</div>
       <div class="bar"><div style="width:${(j.progress * 100).toFixed(1)}%"></div></div>
       <div class="acts">
-        ${j.status === "running" || j.status === "queued" ? `<button class="ghost small" data-cancel="${j.id}">Cancel</button>` : ""}
+        ${live && j.kind === "render" ? btn("pause", j.id, "Pause", "Stop after the current frame; the frames done so far are kept") : ""}
+        ${j.status === "paused" ? btn("resume", j.id, "Resume", "Carry on from where it stopped") : ""}
+        ${j.status === "error" && j.kind === "render" ? btn("resume", j.id, "Retry", "Try again from the last finished segment") : ""}
+        ${live || j.status === "paused" || j.status === "pausing" ? btn("cancel", j.id, "Cancel", "Stop and delete the partial render") : ""}
         ${j.status === "done" ? `<button class="ghost small" data-reveal="${esc(j.output)}">Show in folder</button>` : ""}
+        ${["done", "cancelled", "error"].includes(j.status) ? btn("dismiss", j.id, "Remove", "Remove from this list (the video file stays)") : ""}
       </div>
-    </div>`).join("");
+    </div>`;
+  }).join("");
 }
 $("#jobs").addEventListener("click", async e => {
-  const c = e.target.dataset.cancel, r = e.target.dataset.reveal;
-  if (c) { await api("POST", `/api/jobs/${c}/cancel`); pollJobs(); }
-  if (r) api("POST", "/api/reveal", { path: r }).catch(err => alert(err.message));
+  const b = e.target.closest("button"); if (!b) return;
+  if (b.dataset.reveal) { api("POST", "/api/reveal", { path: b.dataset.reveal }).catch(err => alert(err.message)); return; }
+  const act = b.dataset.act, id = b.dataset.id; if (!act) return;
+  if (act === "cancel") {
+    const j = S.jobs.find(j => j.id === id);
+    if (j && (j.status === "paused" || j.progress > 0.05) && !confirm("Cancel this render and delete what it has done so far?")) return;
+  }
+  b.disabled = true;
+  try { await api("POST", `/api/jobs/${id}/${act}`); } catch (err) { alert(err.message); }
+  pollJobs();
+});
+
+// ------------------------------------------------------------------------------------------
+// projects: a clip with its trim and settings, saved under a name
+// ------------------------------------------------------------------------------------------
+function projectDirty() {
+  if (!S.project || !S.settings) return false;
+  const saved = S.project.settings || {};
+  return Object.keys(saved).some(k => JSON.stringify(saved[k] ?? null) !== JSON.stringify(S.settings[k] ?? null));
+}
+function updateProjectBar() {
+  const el = $("#projName"), dirty = projectDirty();
+  el.classList.toggle("none", !S.project);
+  el.innerHTML = S.project ? esc(S.project.name) + (dirty ? `<span class="dirty" title="Unsaved changes">●</span>` : "") : "No project";
+  $("#projSave").disabled = !S.settings || (!!S.project && !dirty);
+  $("#projSaveAs").disabled = !S.settings;
+  document.title = (S.project ? (dirty ? "• " : "") + S.project.name + " · " : "") + "Vuze Remaster Stitcher";
+}
+function confirmLeaveProject() {
+  return !projectDirty() || confirm(`“${S.project.name}” has unsaved changes. Leave it without saving?`);
+}
+window.addEventListener("beforeunload", e => { if (projectDirty()) { e.preventDefault(); e.returnValue = ""; } });
+
+async function loadProjects() {
+  try { S.projects = await api("GET", "/api/projects"); } catch (e) { console.error(e); S.projects = []; }
+  renderProjectList();
+}
+function renderProjectList() {
+  const f = $("#filter").value.toLowerCase();
+  const list = S.projects.filter(p => !f || (p.name + " " + p.clip).toLowerCase().includes(f));
+  if (!list.length) {
+    $("#projList").innerHTML = `<div class="empty">${S.projects.length ? "No matching projects" : "No projects yet. Open a clip, set the trim and settings, then “Save as…” in the header."}</div>`;
+    return;
+  }
+  $("#projList").innerHTML = list.map(p => {
+    const trim = (p.start || 0) > 0 || p.end != null ? `${fmtTime(p.start || 0)}–${p.end != null ? fmtTime(p.end) : "end"}` : "whole clip";
+    const when = p.modified ? new Date(p.modified * 1000).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" }) : "";
+    return `<div class="proj ${S.project && S.project.id === p.id ? "sel" : ""}" data-id="${p.id}" title="${esc(p.clip)}">
+      ${p.has_thumb ? `<img loading="lazy" src="/api/clips/${p.clip_id}/thumb">` : `<div class="noimg"></div>`}
+      <div class="meta"><div class="name">${esc(p.name)}</div>
+        <div class="sub">${esc(p.clip.split(" / ").pop())} · ${trim}${p.mode ? ` · ${p.mode === "180" ? "VR180" : "360"}` : ""}${p.found ? "" : ` · <span style="color:var(--err)">clip not found</span>`}</div>
+        <div class="sub">${when}</div></div>
+      <div class="acts"><button class="ghost" data-pact="rename" title="Rename">✎</button><button class="ghost" data-pact="delete" title="Delete project (the clip and renders stay)">✕</button></div>
+    </div>`;
+  }).join("");
+}
+$("#projList").addEventListener("click", async e => {
+  const el = e.target.closest(".proj"); if (!el) return;
+  const id = el.dataset.id, act = e.target.dataset.pact, p = S.projects.find(p => p.id === id);
+  if (act === "rename") {
+    const name = await askName("Rename project", p.name, "Rename");
+    if (!name) return;
+    const r = await api("PUT", `/api/projects/${id}`, { name }).catch(err => alert(err.message));
+    if (r && S.project && S.project.id === id) { S.project.name = r.name; updateProjectBar(); }
+    loadProjects();
+  } else if (act === "delete") {
+    if (!confirm(`Delete the project “${p.name}”? The clip and any renders are not affected.`)) return;
+    await api("DELETE", `/api/projects/${id}`).catch(err => alert(err.message));
+    if (S.project && S.project.id === id) { S.project = null; updateProjectBar(); history.replaceState(null, "", "#" + S.clip.id); }
+    loadProjects();
+  } else openProject(id);
+});
+async function openProject(id) {
+  if (S.project && S.project.id === id) return;
+  if (!confirmLeaveProject()) return;
+  let p;
+  try { p = await api("GET", `/api/projects/${id}`); } catch (e) { alert(e.message); return; }
+  if (!p.found) { alert(`The clip of “${p.name}” (${p.clip}) is not in the library. Check the library folders.`); return; }
+  await openClip(p.clip_id, { project: p });
+}
+// the name dialog: resolves to the trimmed name, or null if cancelled
+function askName(title, value, okLabel) {
+  return new Promise(resolve => {
+    const dlg = $("#projDlg");
+    $("#projDlgTitle").textContent = title; $("#projDlgOk").textContent = okLabel;
+    $("#projNameIn").value = value || "";
+    dlg.returnValue = "";
+    dlg.addEventListener("close", () => resolve(dlg.returnValue === "ok" ? $("#projNameIn").value.trim() || null : null), { once: true });
+    dlg.showModal();
+    $("#projNameIn").select();
+  });
+}
+async function saveProject() {
+  if (!S.settings) return;
+  if (!S.project) return saveProjectAs();
+  try {
+    const r = await api("PUT", `/api/projects/${S.project.id}`, { settings: { ...S.settings } });
+    S.project = { ...S.project, settings: r.settings, modified: r.modified };
+  } catch (e) { alert(e.message); }
+  updateProjectBar(); loadProjects();
+}
+async function saveProjectAs() {
+  if (!S.clip || !S.settings) return;
+  const name = await askName("Save project as", S.project ? S.project.name + " copy" : S.clip.name, "Save");
+  if (!name) return;
+  try {
+    S.project = await api("POST", "/api/projects", { name, clip_id: S.clip.id, settings: { ...S.settings } });
+    history.replaceState(null, "", "#p=" + S.project.id);
+  } catch (e) { alert(e.message); }
+  updateProjectBar(); loadProjects();
+}
+// Enter would submit with the form's first button (Cancel): make it mean OK
+$("#projNameIn").addEventListener("keydown", e => {
+  if (e.key === "Enter") { e.preventDefault(); $("#projDlg").close("ok"); }
+});
+$("#projSave").addEventListener("click", saveProject);
+$("#projSaveAs").addEventListener("click", saveProjectAs);
+$("#libTabs").addEventListener("click", e => {
+  const v = e.target.dataset.v; if (!v) return;
+  S.libTab = v;
+  $("#libTabs").querySelectorAll("button").forEach(b => b.classList.toggle("on", b.dataset.v === v));
+  $("#clipList").hidden = v !== "clips"; $("#projList").hidden = v !== "projects";
+  $("#filter").placeholder = v === "clips" ? "Filter clips…" : "Filter projects…";
+  if (v === "projects") loadProjects();
 });
 
 // ------------------------------------------------------------------------------------------
@@ -646,7 +799,10 @@ $("#folders").addEventListener("close", async () => {
 (async function init() {
   loadModels();
   await loadClips();
+  await loadProjects();
   pollJobs();
-  const id = location.hash.slice(1);
-  if (id && S.clips.some(c => c.id === id)) openClip(id);
+  updateProjectBar();
+  const h = location.hash.slice(1);
+  if (h.startsWith("p=")) openProject(h.slice(2));
+  else if (h && S.clips.some(c => c.id === h)) openClip(h);
 })();

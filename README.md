@@ -1,6 +1,6 @@
-# Vuze Remaster
+# Vuze Remaster Stitcher (VRS)
 
-Re-stitches and remasters footage from the Vuze and Vuze+ 3D 360 cameras (8 lenses, 4 stereo pairs) into a 360 over-under or VR180 side-by-side equirect video. See [PLAN.md](PLAN.md) for the roadmap.
+Re-stitches and remasters footage from the Vuze and Vuze+ 3D 360 cameras (8 lenses, 4 stereo pairs) into a 360 over-under or VR180 side-by-side equirect video, with a depth-based stereo stitch and optional open-source video super-resolution (FlashVSR+, FlashVSR, Real-ESRGAN). It runs locally, in the browser, on an NVIDIA GPU. See [PLAN.md](PLAN.md) for the roadmap.
 
 Requirements: Windows, an NVIDIA GPU (24 GB for the FlashVSR+ upscaler), ffmpeg with NVENC (looked up in `C:\Program Files\ffmpeg\bin`, `VUZE_FFMPEG_DIR` or `PATH`; e.g. a full build from [gyan.dev](https://www.gyan.dev/ffmpeg/builds/)) and [uv](https://docs.astral.sh/uv/) (the installer offers to install it).
 
@@ -24,28 +24,40 @@ The editor opens at http://127.0.0.1:8180.
 
 ## Editor
 
-- **Library** (left): Vuze and Vuze+ clips found under the library folders (default `H:\Photos1`; change them with **Folders…**). A clip counts as Vuze footage if it has a calibration file (`VUZ*.yml` / `VZP*.yml`) or the camera's `.CSV` log next to it.
+- **Library** (left) has two tabs:
+  - **Clips**: Vuze and Vuze+ clips found under the library folders (default `H:\Photos1`; change them with **Folders…**). A clip counts as Vuze footage if it has a calibration file (`VUZ*.yml` / `VZP*.yml`) or the camera's `.CSV` log next to it.
+  - **Projects**: your saved projects (see below), newest first, with the clip, the trim range and the date. Hover one to rename (✎) or delete (✕) it; deleting a project leaves the clip and its renders alone.
+  - The filter box filters whichever list is showing.
   - **Calibration:** a clip uses its camera's own calibration file, from its folder or (matched by the serial number in the CSV) from anywhere in the library. If that camera's file can't be found, another camera of the same model stands in (or the bundled nominal one, `vuze/calib/`), marked **borrowed calib**, and before rendering it is refined from the clip itself (see below).
   - **Preview:** a clip opens straight away frame by frame: the server stitches each frame you seek to. In the background it also indexes the clip's keyframes (every 0.5 s; ~10 s for a 2-minute clip), so a click or drag on the timeline shows the nearest one at once and the exact frame follows ~0.5 s later (~40 ms per step forward, so ← / → and slow playback work). For smooth playback, build a 2048×2048 preview video; the button shows an estimate (about 1/3 of the clip's length; short clips build automatically). Previews run in their own queue, so they don't wait behind renders, and opening another clip abandons the previous clips' unfinished previews.
+- **Projects**: a project is a clip plus everything you set for it: the trim points, the direction, the stitching, upscaling and encoding settings. **Save as…** in the header names and saves one; **Save** (**Ctrl+S**) updates it. The header shows the open project, with a dot when it has unsaved changes; the app asks before you leave a project with unsaved changes. Renders of a project are named after it (e.g. `Big Ben walk_180_LR_8192x4096.mp4`). The address bar links to the open project (`#p=…`), so a reload reopens it. Projects are stored in `work/editor/saved_projects/`.
 - **360° source** (top): the whole sphere. Click or drag to aim the VR180 window; the area outside it is dimmed. Grid lines are every 45°, and the brighter ones are the lens-pair axes, where stereo is best. In 360 mode, the red line marks the output's wrap-around seam.
 - **Output** (bottom): shows the output as it will be rendered. Drag to fine-tune the aim. The views are **Frame** (left eye), **Both eyes**, **Anaglyph** (red/cyan glasses) and **Headset** (perspective look-around; drag to look, scroll to zoom).
-- **Trim**: drag the blue handles on the timeline, press **I** / **O** at the playhead, or type start / end times (`1:10.5` or seconds) in the **Trim** panel. Renders cover only the trimmed range.
-  - **Space** plays and pauses.
-  - **← / →** step one frame; hold Shift to step 1 s.
-  - **[ ]** jump to the in / out point.
-- **Stitching**:
-  - **Depth + flow** (default) estimates depth every frame and renders true omni-directional stereo, so the VR180 window can point anywhere. It also aligns lens seams with optical flow.
-  - **Upscale** super-resolves the lens views 2× before stitching. **Detail** sets how much of the added detail is kept.
-    - **FlashVSR+ turbo** (default when installed; otherwise FlashVSR v1.1): a video super-resolution model (one-step diffusion) that uses the neighbouring frames, so it recovers real detail (hair, fabric, text) that single-frame models can't, and is more stable over time. It runs as a pre-pass over the trimmed range, cached in `work/sr_cache/` (an interrupted render resumes it), so renders are slower. FlashVSR+ upscales only the part of each lens the view can draw on (worked out from the lens geometry for any scene depth: a VR180 view uses all 8 lenses but only ~75% of their area) in one worker process for both video streams. A 1-second VR180 clip at 8192×4096 takes ~230 s of pre-pass (model loading included) plus 3.5 s/frame of stitching: ~11 s/frame in all (v1.1 is slower). FlashVSR+ gives the most natural faces and textures; the v1.1 **4×→2×** option gives the most (sometimes invented) detail at ~4× the cost. A full-quality still runs it over the 16 preceding frames (~2.5 min at 4096 per eye).
+- The inspector (right), top to bottom:
+  - **Output**: VR180 side-by-side or 360 over-under.
+  - **Direction**: yaw, pitch and roll of the view.
+  - **Trim**: drag the blue handles on the timeline, press **I** / **O** at the playhead, or type start / end times (`1:10.5` or seconds). Renders cover only the trimmed range.
+    - **Space** plays and pauses.
+    - **← / →** step one frame; hold Shift to step 1 s.
+    - **[ ]** jump to the in / out point.
+  - **Stitching**:
+    - **Depth + flow** (default) estimates depth every frame and renders true omni-directional stereo, so the VR180 window can point anywhere. It also aligns lens seams with optical flow. **IPD** sets the stereo strength. **Basic (fast)** is the old real-time blend.
+    - **Calib.**: *Auto* refines the lens calibration from the footage only when it is borrowed; *Refine from footage* does it for any clip (on the test clips it cut the median lens-to-lens misalignment from ~1.3 px to ~0.25 px); **Calibrate now** runs it immediately (1–2 min, cached in `work/calib/`).
+    - **Stitched frame at playhead** (**Shift+S**) renders the current frame with these settings, without upscaling, at the lenses' native resolution (~1700 px per eye for VR180): seconds rather than minutes.
+  - **Upscaling** (depth + flow stitch only) super-resolves the lens views 2× before stitching. **Detail** sets how much of the added detail is kept.
+    - **FlashVSR+ turbo** (default when installed; otherwise FlashVSR v1.1): a video super-resolution model (one-step diffusion) that uses the neighbouring frames, so it recovers real detail (hair, fabric, text) that single-frame models can't, and is more stable over time. It runs as a pre-pass over the trimmed range, cached in `work/sr_cache/` (an interrupted or paused render resumes it), so renders are slower. FlashVSR+ upscales only the part of each lens the view can draw on (worked out from the lens geometry for any scene depth: a VR180 view uses all 8 lenses but only ~75% of their area) in one worker process for both video streams. A 1-second VR180 clip at 8192×4096 takes ~230 s of pre-pass (model loading included) plus 3.5 s/frame of stitching: ~11 s/frame in all (v1.1 is slower). FlashVSR+ gives the most natural faces and textures; the v1.1 **4×→2×** option gives the most (sometimes invented) detail at ~4× the cost.
     - **Real-ESRGAN 2×**: single-frame, fast.
-  - **Calib.**: *Auto* refines the lens calibration from the footage only when it is borrowed; *Refine from footage* does it for any clip (on the test clips it cut the median lens-to-lens misalignment from ~1.3 px to ~0.25 px); **Calibrate now** runs it immediately (1–2 min, cached in `work/calib/`).
-  - **IPD** sets the stereo strength.
-  - **Basic (fast)** is the old real-time blend.
-  - **Full-quality still at playhead** (**S**) renders the current frame with these settings, upscaling included. **Stitched still (no upscale)** (**Shift+S**) is the same stitch without upscaling, at the lenses' native resolution (~1700 px per eye for VR180): seconds rather than minutes. The still window switches between those and the basic stitch; **Tab** flips between the last two viewed for A/B comparison; click to toggle between fit and 100%. Stills and **Calibrate now** show a progress bar; closing the still window cancels a still that is still rendering.
-- **Render**: queues a full-quality render of the in–out range on the GPU. Output files go to `output/<shoot>/` and are named for VR players, e.g. `HET_0001_180_LR_8192x4096.mp4`. They also carry standard spherical/stereo metadata (st3d/sv3d) for YouTube and players that read it.
-  - **Defaults:** AV1 10-bit at 8192×4096 for VR180 (4096 per eye) and 5760×5760 for 360. That is about the most a Quest 3 decodes (Meta's limit for VR180 is 8192×4096 at 60 fps), and Quest 3 and later decode AV1 in hardware. Choose **HEVC** for older headsets (Quest 2 and Quest Pro have no AV1 hardware decoding) and players. AV1 encoding needs an RTX 40-series GPU or later; on older cards the default falls back to HEVC. On Windows, playing AV1 needs Microsoft's free AV1 Video Extension. Clips you opened before this change switch to the new defaults unless you had changed their codec or size yourself.
+    - **Upscaled frame at playhead** (**S**) renders the current frame with upscaling. With FlashVSR it runs over the 16 preceding frames (~2.5 min at 4096 per eye).
+    - The still window switches between the upscaled, stitched and basic frames; **Tab** flips between the last two viewed for A/B comparison; click to toggle between fit and 100%. Stills and **Calibrate now** show a progress bar; closing the still window cancels a still that is still rendering.
+  - **Encoding**: size per eye, quality and codec, with an estimate of the render time.
+    - **Defaults:** AV1 10-bit at 8192×4096 for VR180 (4096 per eye) and 5760×5760 for 360. That is about the most a Quest 3 decodes (Meta's limit for VR180 is 8192×4096 at 60 fps), and Quest 3 and later decode AV1 in hardware. Choose **HEVC** for older headsets (Quest 2 and Quest Pro have no AV1 hardware decoding) and players. AV1 encoding needs an RTX 40-series GPU or later; on older cards the default falls back to HEVC. On Windows, playing AV1 needs Microsoft's free AV1 Video Extension.
+  - **Render** queues a full-quality render of the in–out range on the GPU. Output files go to `output/<shoot>/` and are named for VR players, e.g. `HET_0001_180_LR_8192x4096.mp4` (or after the project). They also carry standard spherical/stereo metadata (st3d/sv3d) for YouTube and players that read it.
+- **Jobs** (under Render): queued, running and finished renders with their progress.
+  - **Pause** stops a render after the current frame and keeps what it has done; **Resume** carries on from there (it re-stitches a few frames before the pause point so the temporal filters start warm, and the upscaling pre-pass picks up from its cache). Each run is encoded as a segment in `work/editor/render_parts/`; when the last one finishes they are joined without re-encoding and the audio is added.
+  - The job list is saved in `work/editor/jobs.json`. Renders that were running or queued when the app closed come back paused, ready to resume.
+  - **Retry** resumes a render that failed; **Cancel** stops one and deletes its partial output; **Remove** clears a finished one from the list.
 
-Settings are saved per clip in `work/editor/projects/`.
+The working settings of each clip (whether or not it is in a project) are saved as you change them, in `work/editor/projects/`.
 
 ## Command line
 

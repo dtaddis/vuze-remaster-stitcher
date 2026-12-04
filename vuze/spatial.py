@@ -23,7 +23,7 @@ def _full(typ: bytes, payload: bytes, version=0, flags=0) -> bytes:
 
 def build_boxes(stereo: str, fov: str) -> bytes:
     st3d = _full(b"st3d", struct.pack(">B", STEREO[stereo]))
-    svhd = _full(b"svhd", b"vuze-remaster\x00")
+    svhd = _full(b"svhd", b"vuze-remaster-stitcher\x00")
     prhd = _full(b"prhd", struct.pack(">iii", 0, 0, 0))
     if fov == "360":
         bounds = (0, 0, 0, 0)

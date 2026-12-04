@@ -7,7 +7,7 @@ import subprocess
 import threading
 from pathlib import Path
 
-from .ffmpeg import tool
+from .ffmpeg import tool, video_info
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -35,10 +35,14 @@ class StreamReader:
 
     def __init__(self, path: str | Path, stream: int, width: int, height: int,
                  start: float = 0.0, duration: float | None = None, hwaccel: bool = True, prefetch: int = 6,
-                 resize: tuple[int, int] | None = None, codec: str | None = None, quick_start: bool = False):
+                 resize: tuple[int, int] | None = None, codec: str | None = None, quick_start: bool = False,
+                 skip_frames: int = 0):
         """resize=(w, h) with the stream's codec name: scale inside the NVDEC decoder (cheap previews);
         width/height are then the output size. quick_start: first frame as soon as possible (seeking in
-        the editor) with a minimal probe (the MP4 index has all it needs; saves ~65 ms)."""
+        the editor) with a minimal probe (the MP4 index has all it needs; saves ~65 ms).
+        skip_frames: drop this many frames after `start` (decoded, not sent): exactly the frames a reader
+        from `start` would have returned first, which a seek to a later time can't promise. `duration`
+        still counts from `start`."""
         self.frame_bytes = width * height * 3 // 2
         cmd = [tool("ffmpeg"), "-v", "error", "-nostdin"]
         if quick_start:
@@ -50,6 +54,11 @@ class StreamReader:
         if start > 0:
             cmd += ["-ss", f"{start:.6f}"]
         cmd += ["-i", str(path)]
+        if skip_frames > 0:
+            fps = video_info(path)["fps"]
+            cmd += ["-vf", f"trim=start_frame={int(skip_frames)},setpts=PTS-STARTPTS"]
+            if duration is not None:
+                duration = max(duration - skip_frames / fps, 0.5 / fps)
         if duration is not None:
             cmd += ["-t", f"{duration:.6f}"]
         cmd += ["-map", f"0:v:{stream}", "-f", "rawvideo", "-pix_fmt", "nv12", "-"]
@@ -161,3 +170,29 @@ class Encoder:
             pass
         if self.proc.poll() is None:
             self.proc.kill()
+
+
+def join_segments(segments: list[Path], out: str | Path, audio_src: str | Path | None = None, audio_stream: int = 0,
+                  audio_start: float = 0.0, duration: float | None = None):
+    """Joins video-only segments of one encode (same codec and settings: a render that was paused and
+    resumed) without re-encoding, and muxes the source's audio for the whole range."""
+    out = Path(out)
+    lst = out.with_name(out.stem + ".segments.txt")
+    lst.write_text("".join(f"file '{Path(p).resolve().as_posix()}'\n" for p in segments), encoding="utf-8")
+    cmd = [tool("ffmpeg"), "-v", "error", "-y", "-nostdin", "-f", "concat", "-safe", "0", "-i", str(lst)]
+    if audio_src is not None:
+        if audio_start > 0:
+            cmd += ["-ss", f"{audio_start:.6f}"]
+        cmd += ["-i", str(audio_src)]
+    cmd += ["-map", "0:v", "-c:v", "copy"]
+    if audio_src is not None:
+        cmd += ["-map", f"1:a:{audio_stream}?", "-c:a", "aac", "-b:a", "256k"]
+        if duration is not None:
+            cmd += ["-t", f"{duration:.6f}"]
+    cmd += [str(out)]
+    try:
+        r = subprocess.run(cmd, capture_output=True, creationflags=_NO_WINDOW)
+        if r.returncode != 0:
+            raise RuntimeError(f"joining the render's segments failed: {r.stderr.decode(errors='replace').strip()[-800:]}")
+    finally:
+        lst.unlink(missing_ok=True)

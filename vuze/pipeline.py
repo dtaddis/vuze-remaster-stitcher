@@ -203,6 +203,28 @@ class Cancelled(Exception):
     pass
 
 
+class Paused(Exception):
+    """A resumable render stopped between frames at the user's request; the frames done so far are kept."""
+
+    def __init__(self, done: int, total: int):
+        super().__init__(f"paused at frame {done} of {total}")
+        self.done, self.total = done, total
+
+
+class _Either:
+    """is_set() of either of two events (the FlashVSR pre-pass stops for a cancel or a pause alike)."""
+
+    def __init__(self, *evs):
+        self.evs = [e for e in evs if e is not None]
+
+    def is_set(self) -> bool:
+        return any(e.is_set() for e in self.evs)
+
+
+WARMUP_FRAMES = 8        # a resumed HQ render re-runs this many frames before the pause point (discarded) so
+                         # its temporal filters (lens-view denoise, depth smoothing) are settled again
+
+
 def output_name(clip_name: str, s: RenderSettings) -> str:
     """DeoVR/Skybox/HereSphere style suffixes so players detect the format from the name."""
     w, h = s.out_size()
@@ -224,9 +246,40 @@ def make_stitcher(rig, s: RenderSettings):
     return lambda streams: (st.render(streams, "L"), st.render(streams, "R"))
 
 
+def _load_segments(parts_dir: Path) -> list[dict]:
+    meta = parts_dir / "segments.json"
+    try:
+        import json
+        segs = json.loads(meta.read_text())
+    except (OSError, ValueError):
+        return []
+    ok = []
+    for g in segs:                       # a missing or empty file ends the usable list
+        f = parts_dir / g["file"]
+        if not f.exists() or f.stat().st_size == 0:
+            break
+        ok.append(g)
+    return ok
+
+
+def _save_segments(parts_dir: Path, segs: list[dict]):
+    import json
+    tmp = parts_dir / "segments.json.tmp"
+    tmp.write_text(json.dumps(segs, indent=1))
+    os.replace(tmp, parts_dir / "segments.json")
+
+
 def render(clip_video: str, calib: str, out_path: str | Path, s: RenderSettings,
            progress: Callable[[float, str], None] | None = None,
-           cancel: threading.Event | None = None) -> dict:
+           cancel: threading.Event | None = None, pause: threading.Event | None = None,
+           parts_dir: str | Path | None = None) -> dict:
+    """Render s.start..s.end of the clip to out_path.
+
+    parts_dir: makes the render resumable. The video is then encoded in segments kept there; `pause` stops
+    it between frames (raising Paused) with the finished frames saved, and calling render() again with the
+    same settings and parts_dir carries on from there. The segments are joined (no re-encode) and the audio
+    added at the end. An HQ render re-runs WARMUP_FRAMES frames before the resume point, so the seam is
+    not visible. Without parts_dir: one pass straight to the output, and `pause` is ignored."""
     info = video_info(clip_video)
     if info["video_streams"] < 2:
         raise ValueError("expected two video streams (Vuze camera)")
@@ -236,28 +289,77 @@ def render(clip_video: str, calib: str, out_path: str | Path, s: RenderSettings,
     start = max(0.0, s.start)
     dur = max(0.0, end - start)
     n_expected = max(1, int(round(dur * fps)))
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.with_name(out_path.stem + ".partial.mp4")
+    segmented = parts_dir is not None
+    segs: list[dict] = []
+    if segmented:
+        parts_dir = Path(parts_dir)
+        parts_dir.mkdir(parents=True, exist_ok=True)
+        segs = _load_segments(parts_dir)
+    done = sum(g["frames"] for g in segs)
+    t0 = time.time()
+    n = 0
+    if done < n_expected:
+        n = _render_frames(clip_video, calib, info, s, start, dur, n_expected, done, fps, tmp, segs, parts_dir,
+                           progress, cancel, pause)
+    if segmented:
+        if progress:
+            progress(0.999, "joining segments and adding the audio")
+        from .video import join_segments
+        join_segments([parts_dir / g["file"] for g in segs], tmp, audio_src=clip_video, audio_stream=s.audio_stream,
+                      audio_start=start, duration=dur)
+    if s.metadata:
+        spatial.inject(tmp, "lr" if s.mode == "180" else "tb", s.mode)
+    os.replace(tmp, out_path)
+    if segmented:
+        import shutil
+        shutil.rmtree(parts_dir, ignore_errors=True)
+    el = time.time() - t0
+    if progress:
+        resumed = f", {n} in this run" if done else ""
+        progress(1.0, f"done: {done + n} frames{resumed} in {el:.0f}s ({n / max(el, 1e-6):.1f} fps)")
+    return {"frames": done + n, "seconds": el, "path": str(out_path), "settings": asdict(s)}
 
+
+def _render_frames(clip_video, calib, info, s, start, dur, n_expected, done, fps, tmp, segs, parts_dir,
+                   progress, cancel, pause) -> int:
+    """Stitch and encode frames done..n_expected-1: to tmp (with audio) in one pass, or as the next segment
+    in parts_dir. Returns the number of frames encoded."""
+    fw, fh = info["width"], info["height"]
+    segmented = parts_dir is not None
     rig = load_rig(calib, LAYOUT)
     w, h = s.out_size()
     with GPU_LOCK:                                    # free the editor's cached still stitchers
         _STILL_CACHE.clear()
         torch.cuda.empty_cache()
     st = make_stitcher(rig, s)
+    warm = min(done, WARMUP_FRAMES) if s.stitch == "hq" else 0
+    k0 = done - warm                                  # first frame decoded (of the render's range)
     src = None
     if s.stitch == "hq" and is_flashvsr(s.sr_model):
-        src = _flashvsr_prepass(st, rig, clip_video, info, start, dur, n_expected, s, progress, cancel)
+        try:
+            src = _flashvsr_prepass(st, rig, clip_video, info, start, dur, n_expected, s, progress,
+                                    _Either(cancel, pause if segmented else None), skip=k0)
+        except Cancelled:
+            if segmented and pause is not None and pause.is_set() and not (cancel is not None and cancel.is_set()):
+                raise Paused(done, n_expected)
+            raise
 
-    out_path = Path(out_path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out_path.with_name(out_path.stem + ".partial.mp4")
     from .video import Encoder, StreamReader
+    # a resume seeks to the same start as the first run and drops k0 frames, so it lands on exactly the
+    # next frame (a seek to start + k0/fps could be a frame out, from rounding)
     if s.decode_half and s.stitch == "basic":
         fw, fh = fw // 2, fh // 2
-        readers = [StreamReader(clip_video, i, fw, fh, start, dur, resize=(fw, fh), codec=info["codec"]) for i in range(2)]
+        readers = [StreamReader(clip_video, i, fw, fh, start, dur, resize=(fw, fh), codec=info["codec"],
+                                skip_frames=k0) for i in range(2)]
     else:
-        readers = [StreamReader(clip_video, i, fw, fh, start, dur) for i in range(2)]
-    enc = Encoder(tmp, w, h, info["fps_num"], info["fps_den"], s.codec, s.bits, s.cq, s.preset,
-                  audio_src=clip_video, audio_stream=s.audio_stream, audio_start=start, duration=dur, gop=s.gop)
+        readers = [StreamReader(clip_video, i, fw, fh, start, dur, skip_frames=k0) for i in range(2)]
+    seg_file = parts_dir / f"seg{len(segs):03d}.mp4" if segmented else tmp
+    enc = Encoder(seg_file, w, h, info["fps_num"], info["fps_den"], s.codec, s.bits, s.cq, s.preset,
+                  audio_src=None if segmented else clip_video, audio_stream=s.audio_stream, audio_start=start,
+                  duration=dur, gop=s.gop)
     n, t0, last = 0, time.time(), 0.0
     p0 = 0.0 if src is None else src.share          # progress bar share already used by the pre-pass
     cat_dim = 2 if s.mode == "180" else 1
@@ -272,16 +374,28 @@ def render(clip_video: str, calib: str, out_path: str | Path, s: RenderSettings,
     pipelined = (s.stitch == "hq" and getattr(st, "pipelinable", False) and torch.cuda.is_available()
                  and (mode == "1" or (mode == "auto" and not big)))
     back = _EyeRenderThread(st, enc, cat_dim, s.bits) if pipelined else None
+    paused = False
     try:
         while True:
             if cancel is not None and cancel.is_set():
                 raise Cancelled()
+            if segmented and pause is not None and pause.is_set():
+                paused = True
+                break
             bufs = [r.read() for r in readers]
             if any(b is None for b in bufs):
                 break
             with torch.no_grad(), GPU_LOCK:
                 streams = [nv12_to_rgb(torch.frombuffer(b, dtype=torch.uint8).to(DEV, non_blocking=True), fw, fh)
                            for b in bufs]
+                if warm > 0:                          # resuming: settle the temporal filters, output discarded
+                    if progress:
+                        progress(p0 + (1 - p0) * done / n_expected, f"resuming at frame {done}: warming up")
+                    st(streams)
+                    warm -= 1
+                    if warm == 0:
+                        t0 = time.time()              # the speed shown counts only frames that are kept
+                    continue
                 if back is not None and getattr(st, "oom", 0) and mode != "1":
                     # short of GPU memory (another app may hold some): finish the frames in flight, then
                     # go on one frame at a time rather than thrash
@@ -299,9 +413,9 @@ def render(clip_video: str, calib: str, out_path: str | Path, s: RenderSettings,
             if progress and (n == 1 or now - last > 1.0):
                 last, el = now, now - t0
                 rate = f"{n / el:.1f} fps" if n >= el else f"{el / n:.1f} s/frame"
-                eta = (n_expected - n) * el / n
-                progress(min(p0 + (1 - p0) * n / n_expected, 0.999),
-                         f"stitching {n}/{n_expected} frames, {rate}, {eta / 60:.0f} min left")
+                eta = (n_expected - done - n) * el / n
+                progress(min(p0 + (1 - p0) * (done + n) / n_expected, 0.999),
+                         f"stitching {done + n}/{n_expected} frames, {rate}, {eta / 60:.0f} min left")
         if back is not None:
             back.close()
         enc.close()
@@ -314,7 +428,7 @@ def render(clip_video: str, calib: str, out_path: str | Path, s: RenderSettings,
         for r in readers:
             r.close()
         try:
-            tmp.unlink(missing_ok=True)
+            seg_file.unlink(missing_ok=True)          # earlier segments stay: a resume can still use them
         except OSError:
             pass
         raise
@@ -322,14 +436,15 @@ def render(clip_video: str, calib: str, out_path: str | Path, s: RenderSettings,
         r.close()
     if src is not None:
         src.close()
-    if s.metadata:
-        spatial.inject(tmp, "lr" if s.mode == "180" else "tb", s.mode)
-    os.replace(tmp, out_path)
-    el = time.time() - t0
-    if progress:
-        progress(1.0, f"done: {n} frames in {el:.0f}s ({n / max(el, 1e-6):.1f} fps)")
-    return {"frames": n, "seconds": el, "path": str(out_path), "settings": asdict(s)}
-
+    if segmented:
+        if n > 0:
+            segs.append({"file": seg_file.name, "frames": n})
+            _save_segments(parts_dir, segs)
+        else:
+            seg_file.unlink(missing_ok=True)
+        if paused:
+            raise Paused(done + n, n_expected)
+    return n
 
 
 class _EyeRenderThread:
@@ -435,7 +550,7 @@ def probe_used_cameras(st, clip_video: str, info: dict, times: list[float]) -> s
     return {c for c, f in st.ods.used_frac.items() if f > 0.002}
 
 
-def _flashvsr_prepass(st, rig, clip_video, info, start, dur, n_frames, s, progress, cancel):
+def _flashvsr_prepass(st, rig, clip_video, info, start, dur, n_frames, s, progress, cancel, skip: int = 0):
     from .flashvsr import FlashVSRSource, lens_regions, used_tiles
     if progress:
         progress(0.0, "FlashVSR: finding the lenses this view uses")
@@ -454,7 +569,7 @@ def _flashvsr_prepass(st, rig, clip_video, info, start, dur, n_frames, s, progre
         src.prepare(progress=(lambda f, m: progress(src.share * f, m)) if progress else None, cancel=cancel)
     except InterruptedError:
         raise Cancelled()
-    src.open()
+    src.open(skip=skip)                            # a resumed render starts part-way into the range
     st.sr_source = src
     return src
 

@@ -1180,7 +1180,7 @@ wheels = [
 ]
 
 [[package]]
-name = "vuze-remaster"
+name = "vuze-remaster-stitcher"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [

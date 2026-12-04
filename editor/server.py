@@ -1,4 +1,4 @@
-"""Vuze remaster editor: local web server.
+"""Vuze Remaster Stitcher (VRS): local web server for the editor.
 
   uv run python -m editor            -> http://127.0.0.1:8180
 """
@@ -7,6 +7,8 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
+import shutil
 import subprocess
 import threading
 import time
@@ -21,8 +23,8 @@ from fastapi.staticfiles import StaticFiles
 
 from vuze.ffmpeg import video_info
 from vuze.video import default_codec
-from vuze.pipeline import (REFINED_DIR, Cancelled, Clip, FramePreview, KeyframeIndex, RenderSettings, find_clips,
-                           native_eye_width, output_name,
+from vuze.pipeline import (REFINED_DIR, Cancelled, Clip, FramePreview, KeyframeIndex, Paused, RenderSettings,
+                           find_clips, native_eye_width, output_name,
                            proxy_settings, render, resolve_calib, still)
 from vuze import flashvsr
 from vuze.sr import available_models
@@ -30,11 +32,14 @@ from vuze.sr import available_models
 ROOT = Path(__file__).resolve().parents[1]
 WORK = ROOT / "work" / "editor"
 PROXIES = WORK / "proxies"
-PROJECTS = WORK / "projects"
+PROJECTS = WORK / "projects"            # per clip: the editor's current settings (saved as you edit)
+SAVED = WORK / "saved_projects"         # named projects: a clip + its settings, trim included
 STILLS = WORK / "stills"
+PARTS = WORK / "render_parts"           # finished segments of paused / interrupted renders, per job
 STATE_FILE = WORK / "state.json"
 LIBRARY_CACHE = WORK / "library.json"
-for d in (PROXIES, PROJECTS, STILLS):
+JOBS_FILE = WORK / "jobs.json"
+for d in (PROXIES, PROJECTS, SAVED, STILLS, PARTS):
     d.mkdir(parents=True, exist_ok=True)
 
 DEFAULT_STATE = {"roots": [r"H:\Photos1" if Path(r"H:\Photos1").is_dir() else str(Path.home() / "Videos")],
@@ -159,69 +164,158 @@ def clip_settings(cid: str) -> dict:
 # ----------------------------------------------------------------------------------------------
 class Jobs:
     """Renders run one at a time; previews have their own worker so they never wait behind a long render
-    (the GPU is shared per frame through pipeline.GPU_LOCK)."""
+    (the GPU is shared per frame through pipeline.GPU_LOCK).
+
+    Renders can be paused and resumed: the frames done so far are kept as segments (PARTS / job id). The
+    render list is saved to disk, so after the app is closed mid-render the job is still there, paused,
+    and resumes where it stopped."""
+
+    ACTIVE = ("queued", "running", "pausing")
 
     def __init__(self):
         self.jobs: dict[str, dict] = {}
         self.cancels: dict[str, threading.Event] = {}
+        self.pauses: dict[str, threading.Event] = {}
+        self.lock = threading.RLock()
         self.queues = {"render": queue.Queue(), "proxy": queue.Queue()}
+        self._load()
         for q in self.queues.values():
             threading.Thread(target=self._worker, args=(q,), daemon=True).start()
 
-    def submit(self, kind: str, clip: Clip, settings: RenderSettings, out: Path) -> dict:
-        for j in self.jobs.values():
-            if j["status"] in ("queued", "running") and j["output"] == str(out):
-                return j
-        jid = uuid.uuid4().hex[:8]
-        job = {"id": jid, "kind": kind, "clip_id": clip.id, "clip": f"{clip.shoot} / {clip.name}",
-               "status": "queued", "progress": 0.0, "message": "queued", "output": str(out),
-               "settings": asdict(settings), "created": time.time()}
-        self.jobs[jid] = job
-        self.cancels[jid] = threading.Event()
-        self.queues["proxy" if kind == "proxy" else "render"].put((jid, clip, settings, out))
+    # ---- persistence (render jobs only; previews are rebuilt on demand) ----
+    def _load(self):
+        for j in load_json(JOBS_FILE, []):
+            if j.get("kind") != "render":
+                continue
+            if j["status"] in self.ACTIVE:
+                segs = load_json(PARTS / j["id"] / "segments.json", [])
+                done = sum(g.get("frames", 0) for g in segs) if isinstance(segs, list) else 0
+                j.update(status="paused", message="interrupted (the app was closed)"
+                         + (f" · {done} frames kept" if done else "") + " · Resume carries on")
+            self.jobs[j["id"]] = j
+
+    def save(self):
+        with self.lock:
+            keep = sorted((j for j in self.jobs.values() if j["kind"] == "render"), key=lambda j: j["created"])[-100:]
+            try:
+                save_json(JOBS_FILE, keep)
+            except OSError:
+                traceback.print_exc()
+
+    def _set(self, job: dict, **kw):
+        job.update(**kw)
+        self.save()
+
+    # ---- control ----
+    def submit(self, kind: str, clip: Clip, settings: RenderSettings, out: Path, project: dict | None = None) -> dict:
+        with self.lock:
+            for j in self.jobs.values():
+                if j["status"] in self.ACTIVE + ("paused",) and j["output"] == str(out):
+                    return j
+            jid = uuid.uuid4().hex[:8]
+            job = {"id": jid, "kind": kind, "clip_id": clip.id, "clip": f"{clip.shoot} / {clip.name}",
+                   "project": (project or {}).get("name"), "project_id": (project or {}).get("id"),
+                   "status": "queued", "progress": 0.0, "message": "queued", "output": str(out),
+                   "settings": asdict(settings), "created": time.time()}
+            self.jobs[jid] = job
+        self._enqueue(job)
         return job
+
+    def _enqueue(self, job: dict):
+        self.cancels[job["id"]] = threading.Event()
+        self.pauses[job["id"]] = threading.Event()
+        if job["kind"] == "render":
+            self.save()
+        self.queues["proxy" if job["kind"] == "proxy" else "render"].put(job["id"])
 
     def drop_proxies(self, keep_clip: str):
         """Abandon preview-video builds for other clips: they were queued as the user browsed, and would
         otherwise run one after another ahead of (and alongside) the clip being looked at now."""
-        for jid, j in self.jobs.items():
+        for jid, j in list(self.jobs.items()):
             if j["kind"] == "proxy" and j["clip_id"] != keep_clip and j["status"] in ("queued", "running"):
                 self.cancel(jid)
 
     def cancel(self, jid: str):
+        j = self.jobs.get(jid)
+        if j is None:
+            return
         if jid in self.cancels:
             self.cancels[jid].set()
-            if self.jobs[jid]["status"] == "queued":
-                self.jobs[jid].update(status="cancelled", message="cancelled")
+        if j["status"] in ("queued", "paused", "error"):
+            self._set(j, status="cancelled", message="cancelled")
+            shutil.rmtree(PARTS / jid, ignore_errors=True)
+
+    def pause(self, jid: str):
+        j = self.jobs.get(jid)
+        if j is None or j["kind"] != "render":
+            return
+        if j["status"] == "queued":
+            self._set(j, status="paused", message="paused before it started")
+        elif j["status"] == "running":
+            self.pauses[jid].set()
+            j.update(status="pausing", message="pausing after the current frame…")
+
+    def resume(self, jid: str):
+        j = self.jobs.get(jid)
+        if j is None or j["kind"] != "render" or j["status"] not in ("paused", "error"):
+            return
+        j.update(status="queued", message="queued (resumes where it stopped)")
+        self._enqueue(j)
+
+    def dismiss(self, jid: str):
+        j = self.jobs.get(jid)
+        if j is not None and j["status"] in ("done", "cancelled", "error"):
+            self.jobs.pop(jid, None)
+            shutil.rmtree(PARTS / jid, ignore_errors=True)
+            self.save()
 
     def _worker(self, q: queue.Queue):
         while True:
-            jid, clip, settings, out = q.get()
-            job = self.jobs[jid]
-            if job["status"] == "cancelled":
+            jid = q.get()
+            job = self.jobs.get(jid)
+            if job is None or job["status"] != "queued":
+                continue                          # cancelled or paused while it waited
+            try:
+                ensure_library()
+                clip = lib.get(job["clip_id"])
+            except HTTPException:
+                self._set(job, status="error", message="the clip is no longer in the library")
                 continue
+            settings = RenderSettings(**{k: v for k, v in job["settings"].items() if k in SETTING_KEYS})
+            out = Path(job["output"])
             job.update(status="running", message="starting", started=time.time())
 
             def prog(p, m, job=job):
-                job.update(progress=p, message=m)
+                if job["status"] == "pausing":
+                    job.update(progress=p)
+                else:
+                    job.update(progress=p, message=m)
             try:
                 if job["kind"] == "proxy":
                     calib = preview_calib(clip)
+                    r = render(clip.video, calib, out, settings, progress=prog, cancel=self.cancels[jid])
                 else:
                     calib = resolve_calib(clip, settings.calib_refine, progress=prog)
-                r = render(clip.video, calib, out, settings, progress=prog, cancel=self.cancels[jid])
+                    r = render(clip.video, calib, out, settings, progress=prog, cancel=self.cancels[jid],
+                               pause=self.pauses[jid], parts_dir=PARTS / jid)
                 job.update(status="done", progress=1.0)
                 if job["kind"] == "proxy" and r["seconds"] > 5:
                     st = state()
                     st["proxy_fps"] = round(0.5 * st.get("proxy_fps", r["frames"] / r["seconds"])
                                             + 0.5 * r["frames"] / r["seconds"], 1)
                     save_json(STATE_FILE, st)
+            except Paused as e:
+                job.update(status="paused", progress=min(job["progress"], 0.999),
+                           message=f"paused at frame {e.done} of {e.total}")
             except Cancelled:
                 job.update(status="cancelled", message="cancelled")
+                shutil.rmtree(PARTS / jid, ignore_errors=True)
             except Exception as e:  # noqa: BLE001 - report any failure to the UI
                 traceback.print_exc()
                 job.update(status="error", message=str(e)[-600:])
             job["finished"] = time.time()
+            if job["kind"] == "render":
+                self.save()
 
 
 class Tasks:
@@ -274,7 +368,7 @@ class Tasks:
 # ----------------------------------------------------------------------------------------------
 # app
 # ----------------------------------------------------------------------------------------------
-app = FastAPI(title="Vuze Remaster Editor")
+app = FastAPI(title="Vuze Remaster Stitcher")
 lib = Library()
 jobs = Jobs()
 tasks = Tasks()
@@ -304,11 +398,15 @@ def put_state(body: dict = Body(...)):
     return s
 
 
-@app.get("/api/clips")
-def list_clips(refresh: bool = False):
+def ensure_library(refresh: bool = False):
     roots = state()["roots"]
     if refresh or not (lib.scanned or lib.load_cached(roots)):
         lib.scan(roots)
+
+
+@app.get("/api/clips")
+def list_clips(refresh: bool = False):
+    ensure_library(refresh)
     return [{**asdict(c), "has_proxy": proxy_path(c.id).exists(), "has_thumb": thumb_path(c) is not None}
             for c in lib.clips.values()]
 
@@ -456,6 +554,7 @@ def keyframe_progress(cid: str):
 
 @app.post("/api/clips/{cid}/render")
 def make_render(cid: str, body: dict = Body(...)):
+    """body: settings (override the clip's), and project_id: the render is then named after the project."""
     c = lib.get(cid)
     if c.calib is None:
         raise HTTPException(400, "no calibration file for this clip")
@@ -464,10 +563,103 @@ def make_render(cid: str, body: dict = Body(...)):
         if k in SETTING_KEYS:
             setattr(s, k, v)
     out_dir = Path(state()["output_dir"])
-    name = output_name(c.name, s)
-    if s.start > 0 or s.end is not None:
-        name = name.replace(".mp4", f"_{s.start:.1f}-{(s.end if s.end is not None else 0):.1f}s.mp4")
-    return jobs.submit("render", c, s, out_dir / c.shoot / name)
+    project = load_project(body["project_id"]) if body.get("project_id") else None
+    if project is not None and project["clip_id"] != cid:
+        project = None
+    if project is not None:
+        name = output_name(safe_name(project["name"]), s)
+    else:
+        name = output_name(c.name, s)
+        if s.start > 0 or s.end is not None:
+            name = name.replace(".mp4", f"_{s.start:.1f}-{(s.end if s.end is not None else 0):.1f}s.mp4")
+    return jobs.submit("render", c, s, out_dir / c.shoot / name, project=project)
+
+
+# ----------------------------------------------------------------------------------------------
+# named projects: a clip with its settings (trim, direction, stitching, upscaling, encoding)
+# ----------------------------------------------------------------------------------------------
+def safe_name(name: str) -> str:
+    """A project name as a file name (Windows-safe)."""
+    n = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", name).strip(" .")
+    return n[:120] or "project"
+
+
+def project_path(pid: str) -> Path:
+    if not re.fullmatch(r"[0-9a-f]{8,32}", pid):
+        raise HTTPException(404, "unknown project")
+    return SAVED / f"{pid}.json"
+
+
+def load_project(pid: str) -> dict:
+    p = load_json(project_path(pid), None)
+    if p is None:
+        raise HTTPException(404, "unknown project")
+    return p
+
+
+def project_summary(p: dict) -> dict:
+    c = lib.clips.get(p["clip_id"])
+    st = p.get("settings", {})
+    return {k: p.get(k) for k in ("id", "name", "clip_id", "created", "modified")} | {
+        "clip": f"{c.shoot} / {c.name}" if c else p.get("clip_label", "?"),
+        "found": c is not None, "has_thumb": bool(c and thumb_path(c)),
+        "start": st.get("start", 0.0), "end": st.get("end"), "mode": st.get("mode"),
+        "sr_model": st.get("sr_model"), "stitch": st.get("stitch")}
+
+
+def _clean_settings(body: dict) -> dict:
+    return {k: v for k, v in (body or {}).items() if k in SETTING_KEYS}
+
+
+@app.get("/api/projects")
+def list_projects():
+    ensure_library()
+    ps = [load_json(f, None) for f in SAVED.glob("*.json")]
+    return sorted((project_summary(p) for p in ps if p), key=lambda p: -(p.get("modified") or 0))
+
+
+@app.get("/api/projects/{pid}")
+def get_project(pid: str):
+    ensure_library()
+    p = load_project(pid)
+    return p | project_summary(p)
+
+
+@app.post("/api/projects")
+def create_project(body: dict = Body(...)):
+    """body: name, clip_id, settings. Returns the new project."""
+    c = lib.get(body["clip_id"])
+    name = str(body.get("name") or "").strip()
+    if not name:
+        raise HTTPException(400, "the project needs a name")
+    now = time.time()
+    p = {"id": uuid.uuid4().hex[:12], "name": name[:200], "clip_id": c.id, "clip_video": c.video,
+         "clip_label": f"{c.shoot} / {c.name}", "settings": _clean_settings(body.get("settings")),
+         "created": now, "modified": now}
+    save_json(project_path(p["id"]), p)
+    return p | project_summary(p)
+
+
+@app.put("/api/projects/{pid}")
+def update_project(pid: str, body: dict = Body(...)):
+    """body: name and/or settings (replaced as a whole)."""
+    p = load_project(pid)
+    if "name" in body:
+        name = str(body["name"] or "").strip()
+        if not name:
+            raise HTTPException(400, "the project needs a name")
+        p["name"] = name[:200]
+    if "settings" in body:
+        p["settings"] = _clean_settings(body["settings"])
+    p["modified"] = time.time()
+    save_json(project_path(pid), p)
+    return p | project_summary(p)
+
+
+@app.delete("/api/projects/{pid}")
+def delete_project(pid: str):
+    project_path(pid).unlink(missing_ok=True)
+    return {"ok": True}
 
 
 @app.get("/api/models")
@@ -539,6 +731,24 @@ def list_jobs():
 def cancel_job(jid: str):
     jobs.cancel(jid)
     return jobs.jobs.get(jid)
+
+
+@app.post("/api/jobs/{jid}/pause")
+def pause_job(jid: str):
+    jobs.pause(jid)
+    return jobs.jobs.get(jid)
+
+
+@app.post("/api/jobs/{jid}/resume")
+def resume_job(jid: str):
+    jobs.resume(jid)
+    return jobs.jobs.get(jid)
+
+
+@app.post("/api/jobs/{jid}/dismiss")
+def dismiss_job(jid: str):
+    jobs.dismiss(jid)
+    return {"ok": True}
 
 
 @app.post("/api/reveal")

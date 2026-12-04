@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Sets up Vuze Remaster: checks the GPU and ffmpeg, creates the Python environment, fetches upscaling models.
+    Sets up Vuze Remaster Stitcher (VRS): checks the GPU and ffmpeg, creates the Python environment, fetches upscaling models.
 
 .DESCRIPTION
     Safe to re-run: anything already in place is kept. Run it from anywhere; it works in its own folder.
@@ -41,7 +41,7 @@ Write-Step "NVIDIA GPU"
 if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
     Write-Ok (nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader)
 } else {
-    Write-Note "nvidia-smi not found: Vuze Remaster needs an NVIDIA GPU and driver (24 GB recommended for FlashVSR+)."
+    Write-Note "nvidia-smi not found: Vuze Remaster Stitcher needs an NVIDIA GPU and driver (24 GB recommended for FlashVSR+)."
 }
 
 Write-Step "uv (Python package manager)"
@@ -89,7 +89,7 @@ if ($FlashVSRPlus) {
     if (-not (Test-Path (Join-Path $FlashVSRPlusDir ".git"))) {
         git clone https://github.com/OpenImagingLab/FlashVSR_Plus.git $FlashVSRPlusDir
         Assert-Exit "git clone"
-        git -C $FlashVSRPlusDir checkout --quiet b515ffc      # the version Vuze Remaster was tested with
+        git -C $FlashVSRPlusDir checkout --quiet b515ffc      # the version VRS was tested with
         Assert-Exit "git checkout"
     } else { Write-Ok "code: already there" }
 

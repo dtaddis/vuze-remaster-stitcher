@@ -67,8 +67,9 @@ input[type=number] { width: 64px; }
 .track .handle::after { content: ""; position: absolute; left: 3px; width: 4px; top: 0; bottom: 0; background: var(--accent); border-radius: 2px; }
 .track .playhead { position: absolute; top: -4px; bottom: -4px; width: 2px; margin-left: -1px; background: var(--accent2); pointer-events: none; }
 
-.row { display: grid; grid-template-columns: 52px 1fr auto; gap: 8px; align-items: center; margin: 6px 0; }
+.row { display: grid; grid-template-columns: 52px minmax(0, 1fr) auto; gap: 8px; align-items: center; margin: 6px 0; }
 .row > span { color: var(--dim); }
+.row > select { min-width: 0; width: 100%; }
 .kv { display: flex; justify-content: space-between; margin: 3px 0; color: var(--dim); }
 .kv b { color: var(--text); font-weight: 500; font-variant-numeric: tabular-nums; }
 .btns { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
@@ -114,3 +115,29 @@ label.check { display: flex; gap: 8px; align-items: center; margin: 6px 0; color
 .track .kf { position: absolute; left: 0; bottom: 0; height: 3px; background: rgba(255,255,255,.28); border-radius: 0 2px 2px 0; pointer-events: none; transition: width .5s; }
 .still-progress { width: min(420px, 80%); text-align: center; }
 .still-progress .bar { margin: 10px 0 6px; }
+
+/* projects */
+header h1 small { color: var(--dim); font-weight: 500; font-size: 11px; margin-left: 4px; letter-spacing: .06em; }
+.project-bar { display: flex; align-items: center; gap: 6px; padding-left: 14px; border-left: 1px solid var(--line); }
+.proj-name { font-weight: 600; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.proj-name.none { color: var(--dim); font-weight: 400; }
+.proj-name .dirty { color: var(--accent2); margin-left: 4px; }
+button:disabled { opacity: .45; cursor: default; }
+.lib-tabs { margin: 10px 10px 0; width: auto; }
+.proj { display: flex; gap: 8px; align-items: center; padding: 6px 10px; cursor: pointer; position: relative; }
+.proj:hover { background: var(--panel2); }
+.proj.sel { background: #1f3550; }
+.proj img, .proj .noimg { width: 76px; height: 38px; object-fit: cover; border-radius: 3px; background: #000; flex: none; }
+.proj .meta { min-width: 0; flex: 1; }
+.proj .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.proj .sub { color: var(--dim); font-size: 11px; }
+.proj .acts { display: none; gap: 2px; }
+.proj:hover .acts { display: flex; }
+.proj .acts button { padding: 1px 6px; font-size: 11px; }
+
+/* grouped inspector sections, each ending in its own frame button */
+.group { border: 1px solid var(--line); border-radius: 8px; padding: 0 10px 10px; margin-top: 14px; }
+.group h2 { margin-top: 10px; }
+.section-btn { width: 100%; margin-top: 10px; }
+#srOpts.off { opacity: .4; pointer-events: none; }
+.job.paused .bar > div, .job.pausing .bar > div { background: var(--accent2); }
