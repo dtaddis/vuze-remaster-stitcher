@@ -159,13 +159,14 @@ def resolve_calib(clip: Clip, mode: str = "auto", progress: Callable[[float, str
 @dataclass
 class RenderSettings:
     mode: str = "180"            # "180" -> VR180 side-by-side, "360" -> 360 over-under
-    eye_width: int = 3840        # per-eye width (360: height = width/2; 180: square)
+    eye_width: int = 4096        # per-eye width (360: height = width/2; 180: square). VR180 4096 = 8192x4096,
+                                 # the most Quest 3 decodes (Meta's limit for 180 SBS at 60 fps)
     yaw: float = 0.0
     pitch: float = 0.0
     roll: float = 0.0
     start: float = 0.0
     end: float | None = None
-    codec: str = "hevc"
+    codec: str = "av1"           # "av1" | "hevc" | "h264" (8-bit); see video.default_codec()
     bits: int = 10
     cq: int = 18
     preset: str = "p6"

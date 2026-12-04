@@ -42,20 +42,21 @@ The editor opens at http://127.0.0.1:8180.
   - **IPD** sets the stereo strength.
   - **Basic (fast)** is the old real-time blend.
   - **Full-quality still at playhead** (**S**) renders the current frame with these settings, upscaling included. **Stitched still (no upscale)** (**Shift+S**) is the same stitch without upscaling, at the lenses' native resolution (~1700 px per eye for VR180): seconds rather than minutes. The still window switches between those and the basic stitch; **Tab** flips between the last two viewed for A/B comparison; click to toggle between fit and 100%. Stills and **Calibrate now** show a progress bar; closing the still window cancels a still that is still rendering.
-- **Render**: queues a full-quality render of the in–out range on the GPU. Output files go to `output/<shoot>/` and are named for VR players, e.g. `HET_0001_180_LR_5760x2880.mp4`. They also carry standard spherical/stereo metadata (st3d/sv3d) for YouTube and players that read it.
+- **Render**: queues a full-quality render of the in–out range on the GPU. Output files go to `output/<shoot>/` and are named for VR players, e.g. `HET_0001_180_LR_8192x4096.mp4`. They also carry standard spherical/stereo metadata (st3d/sv3d) for YouTube and players that read it.
+  - **Defaults:** AV1 10-bit at 8192×4096 for VR180 (4096 per eye) and 5760×5760 for 360. That is about the most a Quest 3 decodes (Meta's limit for VR180 is 8192×4096 at 60 fps), and Quest 3 and later decode AV1 in hardware. Choose **HEVC** for older headsets (Quest 2 and Quest Pro have no AV1 hardware decoding) and players. AV1 encoding needs an RTX 40-series GPU or later; on older cards the default falls back to HEVC. On Windows, playing AV1 needs Microsoft's free AV1 Video Extension. Clips you opened before this change switch to the new defaults unless you had changed their codec or size yourself.
 
 Settings are saved per clip in `work/editor/projects/`.
 
 ## Command line
 
 ```powershell
-uv run python tools/render.py "H:\...\HET_0001\HET_0001.MP4" --mode 180 --eye-width 2880 --yaw 90 --start 10 --end 20
+uv run python tools/render.py "H:\...\HET_0001\HET_0001.MP4" --mode 180 --yaw 90 --start 10 --end 20
 uv run python tools/render.py "H:\...\HET_0001\HET_0001.MP4" --mode 180 --eye-width 3840 --yaw 127 --hq --sr realesrgan-x2
 ```
 
-`--hq` selects the depth + flow stitch (`--no-flow`, `--ipd 64`). `--sr` names a model from `work/models/sr/` (`realesrgan-x2`, or the file name of any spandrel-compatible model), and `--sr-strength` scales its detail.
+The defaults are VR180, 4096 per eye and AV1 (`--codec hevc` for HEVC). `--hq` selects the depth + flow stitch (`--no-flow`, `--ipd 64`). `--sr` names a model from `work/models/sr/` (`realesrgan-x2`, or the file name of any spandrel-compatible model), and `--sr-strength` scales its detail.
 
-Speed on an RTX 4090, VR180 at 3840 per eye: about 2.7 s/frame for `--hq` and 5.9 s/frame with `--sr realesrgan-x2`. The basic stitch runs in real time. The HQ stitch overlaps the next frame's depth with this frame's eye rendering on a second thread (`VUZE_PIPELINE=0` turns that off; the output is the same).
+Speed on an RTX 4090, VR180 at 3840 per eye: about 2.7 s/frame for `--hq` and 5.9 s/frame with `--sr realesrgan-x2`. The basic stitch runs at about 5 fps at 8192×4096. The HQ stitch overlaps the next frame's depth with this frame's eye rendering on a second thread (`VUZE_PIPELINE=0` turns that off; the output is the same).
 
 FlashVSR runs in a separate Python environment that has it installed (by default the ComfyUI one of an `ai-remaster-pipeline` folder beside this project, with the `ComfyUI-FlashVSR_Ultra_Fast` node and `models/FlashVSR-v1.1`): set `VUZE_FLASHVSR_PYTHON` and `VUZE_FLASHVSR_COMFY` to point elsewhere.
 

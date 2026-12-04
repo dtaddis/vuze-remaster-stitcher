@@ -20,6 +20,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from vuze.ffmpeg import video_info
+from vuze.video import default_codec
 from vuze.pipeline import (REFINED_DIR, Cancelled, Clip, FramePreview, KeyframeIndex, RenderSettings, find_clips,
                            native_eye_width, output_name,
                            proxy_settings, render, resolve_calib, still)
@@ -115,7 +116,8 @@ def preview_calib(c: Clip) -> str:
     return str(refined) if (c.calib_source != "own" and refined.exists()) else c.calib
 
 
-SETTINGS_VERSION = 3         # 2: FlashVSR became the default upscaler; 3: FlashVSR+ did
+SETTINGS_VERSION = 4         # 2: FlashVSR became the default upscaler; 3: FlashVSR+ did; 4: AV1 at 8192x4096
+DEFAULT_EYE_WIDTH = {"180": 4096, "360": 5760}   # 8192x4096 SBS / 5760x5760 OU: about the most Quest 3 decodes
 
 
 def default_sr_model() -> str | None:
@@ -128,7 +130,8 @@ def default_sr_model() -> str | None:
 
 def default_settings() -> dict:
     s = asdict(RenderSettings())
-    s["eye_width"] = 2880
+    s["eye_width"] = DEFAULT_EYE_WIDTH[s["mode"]]
+    s["codec"] = default_codec()
     s["stitch"] = "hq"
     s["sr_model"] = default_sr_model()
     return s
@@ -140,7 +143,14 @@ def clip_settings(cid: str) -> dict:
     v = saved.get("settings_version", 1)
     if v < 2 or (v < 3 and saved.get("sr_model") == "flashvsr-x2"):   # saved under an older default: take the new one
         saved.pop("sr_model", None)
+    if v < 4:                     # left at the old defaults (HEVC, 2880 / 3840 per eye): take the new ones
+        if saved.get("codec") == "hevc":
+            saved.pop("codec")
+        if saved.get("eye_width") == {"180": 2880, "360": 3840}.get(saved.get("mode", "180")):
+            saved.pop("eye_width")
     s.update({k: v for k, v in saved.items() if k in SETTING_KEYS})
+    if "eye_width" not in saved:
+        s["eye_width"] = DEFAULT_EYE_WIDTH.get(s["mode"], s["eye_width"])
     return s
 
 

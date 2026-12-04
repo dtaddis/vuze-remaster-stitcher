@@ -1,6 +1,7 @@
 """Streaming decode (NVDEC via ffmpeg) and encode (NVENC via ffmpeg) through pipes."""
 from __future__ import annotations
 
+import functools
 import queue
 import subprocess
 import threading
@@ -9,6 +10,24 @@ from pathlib import Path
 from .ffmpeg import tool
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+@functools.lru_cache(maxsize=None)
+def av1_nvenc_ok() -> bool:
+    """Whether this GPU can encode AV1 with NVENC (RTX 40 series or later): encodes one tiny 10-bit frame."""
+    try:
+        r = subprocess.run([tool("ffmpeg"), "-v", "error", "-nostdin", "-f", "lavfi", "-i", "color=c=gray:s=256x256:d=0.04",
+                            "-pix_fmt", "p010le", "-c:v", "av1_nvenc", "-frames:v", "1", "-f", "null", "-"],
+                           capture_output=True, timeout=30, creationflags=_NO_WINDOW)
+        return r.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def default_codec() -> str:
+    """AV1 where the GPU can encode it (Quest 3 and later decode it in hardware, and it is smaller at the same
+    quality); HEVC otherwise."""
+    return "av1" if av1_nvenc_ok() else "hevc"
 
 
 class StreamReader:

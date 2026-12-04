@@ -27,7 +27,7 @@ const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 const wrap180 = a => ((a + 180) % 360 + 360) % 360 - 180;
 
 const WIDTHS = { "180": [1920, 2048, 2880, 3840, 4096], "360": [2880, 3840, 4096, 5760, 7680] };
-const DEFAULT_W = { "180": 2880, "360": 3840 };
+const DEFAULT_W = { "180": 4096, "360": 5760 };   // 8192x4096 SBS / 5760x5760 OU
 
 const S = {
   clips: [], clip: null, info: null, settings: null, fps: 30000 / 1001,
