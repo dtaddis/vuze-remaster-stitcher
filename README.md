@@ -36,7 +36,7 @@ The editor opens at http://127.0.0.1:8180.
 - **Stitching**:
   - **Depth + flow** (default) estimates depth every frame and renders true omni-directional stereo, so the VR180 window can point anywhere. It also aligns lens seams with optical flow.
   - **Upscale** super-resolves the lens views 2× before stitching. **Detail** sets how much of the added detail is kept.
-    - **FlashVSR+ turbo** (default when installed; otherwise FlashVSR v1.1): a video super-resolution model (one-step diffusion) that uses the neighbouring frames, so it recovers real detail (hair, fabric, text) that single-frame models can't, and is more stable over time. It runs as a pre-pass over the trimmed range on the lenses the view uses, cached in `work/sr_cache/` (an interrupted render resumes it), so renders are slower: roughly +6 s/frame for VR180 at 2× with FlashVSR+ (+8 s with v1.1). FlashVSR+ gives the most natural faces and textures; the v1.1 **4×→2×** option gives the most (sometimes invented) detail at ~4× the cost. A full-quality still runs it over the 16 preceding frames (1–3 min).
+    - **FlashVSR+ turbo** (default when installed; otherwise FlashVSR v1.1): a video super-resolution model (one-step diffusion) that uses the neighbouring frames, so it recovers real detail (hair, fabric, text) that single-frame models can't, and is more stable over time. It runs as a pre-pass over the trimmed range, cached in `work/sr_cache/` (an interrupted render resumes it), so renders are slower. FlashVSR+ upscales only the part of each lens the view can draw on (worked out from the lens geometry for any scene depth: a VR180 view uses all 8 lenses but only ~75% of their area) in one worker process for both video streams. A 1-second VR180 clip at 8192×4096 takes ~230 s of pre-pass (model loading included) plus 3.5 s/frame of stitching: ~11 s/frame in all (v1.1 is slower). FlashVSR+ gives the most natural faces and textures; the v1.1 **4×→2×** option gives the most (sometimes invented) detail at ~4× the cost. A full-quality still runs it over the 16 preceding frames (~2.5 min at 4096 per eye).
     - **Real-ESRGAN 2×**: single-frame, fast.
   - **Calib.**: *Auto* refines the lens calibration from the footage only when it is borrowed; *Refine from footage* does it for any clip (on the test clips it cut the median lens-to-lens misalignment from ~1.3 px to ~0.25 px); **Calibrate now** runs it immediately (1–2 min, cached in `work/calib/`).
   - **IPD** sets the stereo strength.
@@ -56,7 +56,7 @@ uv run python tools/render.py "H:\...\HET_0001\HET_0001.MP4" --mode 180 --eye-wi
 
 The defaults are VR180, 4096 per eye and AV1 (`--codec hevc` for HEVC). `--hq` selects the depth + flow stitch (`--no-flow`, `--ipd 64`). `--sr` names a model from `work/models/sr/` (`realesrgan-x2`, or the file name of any spandrel-compatible model), and `--sr-strength` scales its detail.
 
-Speed on an RTX 4090, VR180 at 3840 per eye: about 2.7 s/frame for `--hq` and 5.9 s/frame with `--sr realesrgan-x2`. The basic stitch runs at about 5 fps at 8192×4096. The HQ stitch overlaps the next frame's depth with this frame's eye rendering on a second thread (`VUZE_PIPELINE=0` turns that off; the output is the same).
+Speed on an RTX 4090, VR180 at 3840 per eye: about 2.7 s/frame for `--hq` and 5.9 s/frame with `--sr realesrgan-x2`. The basic stitch runs at about 5 fps at 8192×4096. The HQ stitch overlaps the next frame's depth with this frame's eye rendering on a second thread (15–20% faster, same output). That holds two frames in GPU memory, so it is off for FlashVSR renders above ~24 MP (e.g. 8192×4096), where it would run out of VRAM and be 2.3× slower, and it switches off mid-render if memory runs short. `VUZE_PIPELINE=1` / `0` forces it on / off.
 
 FlashVSR runs in a separate Python environment that has it installed (by default the ComfyUI one of an `ai-remaster-pipeline` folder beside this project, with the `ComfyUI-FlashVSR_Ultra_Fast` node and `models/FlashVSR-v1.1`): set `VUZE_FLASHVSR_PYTHON` and `VUZE_FLASHVSR_COMFY` to point elsewhere.
 
@@ -70,7 +70,7 @@ Tuning knobs for experiments (environment variables):
 - `VUZE_MCF`: strength of the motion-compensated temporal filter (default 0.6; 0 turns it off).
 - `VUZE_CONSENSUS`: disagreement threshold for the seam switch (default 0.12; 0 turns it off).
 - `VUZE_VRAM_FRACTION`: GPU memory cap (default 0.7).
-- `VUZE_FVSR_RESIDENT=0`: makes the FlashVSR+ worker move its model off the GPU while decoding (~20% slower). By default it keeps it there when nvidia-smi shows room for the measured peak plus `VUZE_FVSR_MARGIN_GB` (default 0.5); running out of VRAM on Windows spills into system memory, which is much slower.
+- `VUZE_FVSR_RESIDENT=0`: makes the FlashVSR+ worker move its model off the GPU while decoding (~18% slower). By default it keeps it there when nvidia-smi shows room for the measured peak plus `VUZE_FVSR_MARGIN_GB` (default 0.5), and the render picks FlashVSR+'s tile size so that it fits (3.6 MP tiles when the GPU is otherwise free, else 2.5 MP: about as fast); running out of VRAM on Windows spills into system memory, which is much slower.
 
 Debug tools:
 - `tools/seam_map.py`: shows where lenses are blended.

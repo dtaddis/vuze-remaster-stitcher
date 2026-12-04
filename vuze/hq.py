@@ -55,6 +55,7 @@ class HQStitcher:
         self.detail_ema = [TemporalEMA(alpha=opts.sr_temporal, down=8) for _ in range(2)] if opts.sr_temporal > 0 else None
         self.mcf = MotionCompensatedFilter(alpha=opts.temporal_denoise, detail_alpha=max(opts.sr_temporal, 0.0))             if opts.temporal_denoise > 0 else None
         self.n = 0
+        self.oom = 0                     # out-of-memory retries (render() stops pipelining frames after one)
         self.last_range = None
 
     def reset(self):
@@ -88,12 +89,14 @@ class HQStitcher:
             try:
                 streams = self.mcf(streams)
             except torch.OutOfMemoryError:
+                self.oom += 1
                 torch.cuda.empty_cache()
                 streams = self.mcf(streams)
         try:
             return self._prepare(streams, src_detail)
         except torch.OutOfMemoryError:
             # usually fragmentation of the capped cache: release it and try the frame once more
+            self.oom += 1
             torch.cuda.empty_cache()
             return self._prepare(streams, src_detail)
 
@@ -103,6 +106,7 @@ class HQStitcher:
         try:
             return self._finish(f)
         except torch.OutOfMemoryError:
+            self.oom += 1
             torch.cuda.empty_cache()
             return self._finish(f)
 

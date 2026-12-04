@@ -192,10 +192,13 @@ function estimateSpeed(st) {
   const m = (S.models || []).find(m => m.id === st.sr_model);
   let sr = 0;
   if (m && m.video) {
-    // FlashVSR pre-pass: per lens the view uses (~5 for VR180, 8 for 360) per frame, +30% for v1.1's chunk
+    // FlashVSR pre-pass: per lens the view uses per frame. VR180 draws on all 8 lenses, but FlashVSR+ only
+    // upscales the part of each it samples (~0.75 of their area: ~6 lens units); 360 needs all 8 whole.
+    // +30% for v1.1's chunk
     // warm-up (FlashVSR+ streams each lens continuously)
     const warm = m.id.startsWith("flashvsr-plus") ? 1.0 : 1.3;
-    sr = m.cost * (st.mode === "180" ? 5 : 8) * warm + 0.3 + 0.5 * px;
+    const lenses = st.mode === "180" ? (m.id.startsWith("flashvsr-plus") ? 6 : 8) : 8;
+    sr = m.cost * lenses * warm + 0.3 + 0.5 * px;
   } else if (st.sr_model) sr = 2.7 + 0.5 * px;
   const spf = 1.76 + 0.4 * px + (st.flow_refine ? 0.54 * px : 0) + sr;
   return { fps: 1 / spf };

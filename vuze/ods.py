@@ -24,6 +24,7 @@ def _smoothstep(e0, e1, x):
 
 
 class OdsRenderer:
+    FOOT_CELL = 16
     def __init__(self, rig: Rig, width: int, height: int, view: View = View(),
                  lon_range=(-math.pi, math.pi), ipd_mm: float = 64.0, sigma_mm: float = 18.0,
                  pole_fade=(50.0, 85.0), chunk_rows: int = 1024, occlusion: bool = True):
@@ -32,6 +33,9 @@ class OdsRenderer:
         self.used: set[int] = set()        # cameras that contributed to any render so far
         self.used_frac: dict[int, float] = {}   # camera -> largest share of output pixels it weighted > 5%
         self._wcount: dict = {}                  # (pass, camera) -> pixel count this render (GPU tensors)
+        # set to {} to record, per camera, which of its stream pixels any render samples with real weight:
+        # a coarse map of FOOT_CELL-pixel cells (for cropping a video-SR pre-pass to what is used)
+        self.footprint: dict[int, torch.Tensor] | None = None
         self.lowfreq_blend = os.environ.get("VUZE_LOWFREQ", "1") == "1"
         self.quality_k = float(os.environ.get("VUZE_QK", "3"))
         self.consensus_tau = float(os.environ.get("VUZE_CONSENSUS", "0.12"))
@@ -363,6 +367,15 @@ class OdsRenderer:
         for (cam, perp, gx, gy, theta, e, _e0), w, m in zip(cand, wts, wmax):
             if m < 1e-4:
                 continue
+            if self.footprint is not None:
+                c = self.FOOT_CELL
+                m = w > 1e-3
+                ix = (gx[m] / c).long().clamp_(0, 2 * TILE_W // c - 1)
+                iy = (gy[m] / c).long().clamp_(0, 2 * TILE_H // c - 1)
+                g = self.footprint.get(cam.idx)
+                if g is None:
+                    g = self.footprint[cam.idx] = torch.zeros((2 * TILE_H // c, 2 * TILE_W // c), dtype=torch.bool, device=DEV)
+                g[iy, ix] = True
             if track:
                 self.used.add(cam.idx)
                 # share of the output where this camera carries real weight (for choosing which lenses

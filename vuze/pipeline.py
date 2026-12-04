@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
 import os
 import queue
@@ -20,6 +21,8 @@ from .ffmpeg import video_info
 from .gpu import DEV, GpuStitcher, View, nv12_to_rgb, rgb_to_yuv420
 from .flashvsr import is_flashvsr
 from .rig import LAYOUT, load_rig
+
+log = logging.getLogger(__name__)
 
 warnings.filterwarnings("ignore", message="The given buffer is not writable")
 
@@ -261,8 +264,13 @@ def render(clip_video: str, calib: str, out_path: str | Path, s: RenderSettings,
     # HQ: pipeline two frames. This thread runs the first half of frame t+1 (temporal filter, depth: mostly
     # RAFT, long GPU kernels) while a second thread runs frame t's eye renders (thousands of small kernels
     # driven from Python) on its own CUDA stream, so each fills the other's gaps. Same results as in order.
-    pipelined = (s.stitch == "hq" and getattr(st, "pipelinable", False)
-                 and os.environ.get("VUZE_PIPELINE", "1") == "1" and torch.cuda.is_available())
+    # It holds two frames' working sets in two allocator pools, though. Measured (RTX 4090, VR180, 0.7 VRAM
+    # cap): 15-20% faster up to 3456 per eye, and at 4096 without video SR; at 4096 with FlashVSR detail it
+    # needs 22 GB, spills or runs out, and is 2.3x SLOWER (8.4 vs 3.6 s/frame). VUZE_PIPELINE=1/0 forces it.
+    mode = os.environ.get("VUZE_PIPELINE", "auto")
+    big = w * h > 24e6 and is_flashvsr(s.sr_model)
+    pipelined = (s.stitch == "hq" and getattr(st, "pipelinable", False) and torch.cuda.is_available()
+                 and (mode == "1" or (mode == "auto" and not big)))
     back = _EyeRenderThread(st, enc, cat_dim, s.bits) if pipelined else None
     try:
         while True:
@@ -274,6 +282,13 @@ def render(clip_video: str, calib: str, out_path: str | Path, s: RenderSettings,
             with torch.no_grad(), GPU_LOCK:
                 streams = [nv12_to_rgb(torch.frombuffer(b, dtype=torch.uint8).to(DEV, non_blocking=True), fw, fh)
                            for b in bufs]
+                if back is not None and getattr(st, "oom", 0) and mode != "1":
+                    # short of GPU memory (another app may hold some): finish the frames in flight, then
+                    # go on one frame at a time rather than thrash
+                    back.close()
+                    back = None
+                    torch.cuda.empty_cache()
+                    log.info("render: GPU memory is short; continuing without frame pipelining")
                 if back is not None:
                     back.put(st.prepare(streams))
                 else:
@@ -421,13 +436,15 @@ def probe_used_cameras(st, clip_video: str, info: dict, times: list[float]) -> s
 
 
 def _flashvsr_prepass(st, rig, clip_video, info, start, dur, n_frames, s, progress, cancel):
-    from .flashvsr import FlashVSRSource, used_tiles
+    from .flashvsr import FlashVSRSource, lens_regions, used_tiles
     if progress:
         progress(0.0, "FlashVSR: finding the lenses this view uses")
     times = [start + dur * f for f in (0.02, 0.5, 0.95)]
     cams = probe_used_cameras(st, clip_video, info, times)
+    with GPU_LOCK:
+        regions = lens_regions(st.ods, rig, cams)
     src = FlashVSRSource(s.sr_model, clip_video, start, n_frames, f"{info['fps_num']}/{info['fps_den']}",
-                         info["width"], info["height"], used_tiles(rig, cams))
+                         info["width"], info["height"], used_tiles(rig, cams), regions)
     # progress bar share of the pre-pass, from the expected costs (~4 s/frame for the stitch itself)
     pre = src.eta_seconds()
     src.share = pre / (pre + n_frames * 4.0)
@@ -497,7 +514,7 @@ FVSR_STILL_HISTORY = 16                               # frames of history FlashV
 def _still_flashvsr(clip_video, calib, t, s, info, prog=lambda f, m: None, cancel=None):
     """A still with video SR: FlashVSR runs over the frames leading up to t (it needs history), then the
     last one is stitched with that detail."""
-    from .flashvsr import FlashVSRSource, used_tiles
+    from .flashvsr import FlashVSRSource, lens_regions, used_tiles
     prog(0.01, "finding the lenses this view uses")
     fps = info["fps"]
     t0 = max(0.0, t - FVSR_STILL_HISTORY / fps)
@@ -508,8 +525,10 @@ def _still_flashvsr(clip_video, calib, t, s, info, prog=lambda f, m: None, cance
         torch.cuda.empty_cache()
     st = make_stitcher(rig, s)
     cams = probe_used_cameras(st, clip_video, info, [t])
+    with GPU_LOCK:
+        regions = lens_regions(st.ods, rig, cams)
     src = FlashVSRSource(s.sr_model, clip_video, t0, n, f"{info['fps_num']}/{info['fps_den']}",
-                         info["width"], info["height"], used_tiles(rig, cams))
+                         info["width"], info["height"], used_tiles(rig, cams), regions)
     with GPU_LOCK:
         torch.cuda.empty_cache()
     if cancel is not None and cancel.is_set():

@@ -33,8 +33,10 @@ ap.add_argument("--model", default="FlashVSR-v1.1")
 ap.add_argument("--mode", default="tiny", help="comfy: tiny | tiny-long | full; plus: turbo | base | v1")
 ap.add_argument("--ffmpeg", required=True)
 ap.add_argument("--video", required=True)
-ap.add_argument("--stream", type=int, required=True)
-ap.add_argument("--tiles", required=True, help="e.g. 00,01,11 (row col)")
+ap.add_argument("--stream", type=int, default=-1, help="comfy-flashvsr: the video stream")
+ap.add_argument("--tiles", required=True,
+                help="comfy-flashvsr: e.g. 00,01,11 (row col); flashvsr-plus: stream:row:col:y0:y1:x0:x1,... "
+                     "(the region of each lens tile to super-resolve, tile pixels)")
 ap.add_argument("--start", type=float, default=0.0)
 ap.add_argument("--frames", type=int, required=True)
 ap.add_argument("--fps", default="30000/1001")
@@ -76,7 +78,7 @@ _exit_with_parent(a.parent_pid)
 
 out_dir = Path(a.out)
 out_dir.mkdir(parents=True, exist_ok=True)
-tiles = [(int(t[0]), int(t[1])) for t in a.tiles.split(",") if t]
+tiles = [(int(t[0]), int(t[1])) for t in a.tiles.split(",") if t and ":" not in t]
 TW, TH = a.width // 2, a.height // 2
 n_chunks = (a.frames + a.chunk - 1) // a.chunk
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -155,23 +157,31 @@ def run_plus():
     import json
     if a.out_scale and a.out_scale != a.scale:
         raise SystemExit("flashvsr-plus: --out-scale must equal --scale")
-    H, W = TH * a.scale, TW * a.scale
-    ys, xs = _grid(H, W)
-    parts = [(y0, y1, x0, x1) for y0, y1 in ys for x0, x1 in xs]
+    sc = a.scale
 
-    def part_path(rc, j, k):
-        return out_dir / f"t{rc[0]}{rc[1]}p{j}_{k:04d}.mkv"
+    def part_path(s, rc, j, k):
+        return out_dir / f"s{s}" / f"t{rc[0]}{rc[1]}p{j}_{k:04d}.mkv"
 
-    jobs = []                                          # (rc, j, first missing chunk)
+    # each lens: only its region (the part of the lens the view uses), split into parts that fit in VRAM
+    lenses = []                                        # (stream, (r, c), region, H, W, parts)
+    for tok in a.tiles.split(","):
+        s, r, c, ry0, ry1, rx0, rx1 = map(int, tok.split(":"))
+        H, W = (ry1 - ry0) * sc, (rx1 - rx0) * sc
+        ys, xs = _grid(H, W)
+        (out_dir / f"s{s}").mkdir(parents=True, exist_ok=True)
+        (out_dir / f"s{s}" / f"t{r}{c}.json").write_text(json.dumps(
+            {"H": H, "W": W, "ys": ys, "xs": xs, "oy": ry0 * sc, "ox": rx0 * sc}))
+        lenses.append((s, (r, c), (ry0, ry1, rx0, rx1), H, W, [(y0, y1, x0, x1) for y0, y1 in ys for x0, x1 in xs]))
+
+    jobs = []                                          # (lens, j, first missing chunk)
     done = 0
-    for rc in tiles:
-        (out_dir / f"t{rc[0]}{rc[1]}.json").write_text(json.dumps({"H": H, "W": W, "ys": ys, "xs": xs}))
-        for j in range(len(parts)):
-            have = [part_path(rc, j, k).exists() for k in range(n_chunks)]
+    for ln in lenses:
+        for j in range(len(ln[5])):
+            have = [part_path(ln[0], ln[1], j, k).exists() for k in range(n_chunks)]
             done += sum(have)
             if not all(have):
-                jobs.append((rc, j, have.index(False)))
-    total = n_chunks * len(tiles) * len(parts)
+                jobs.append((ln, j, have.index(False)))
+    total = n_chunks * sum(len(ln[5]) for ln in lenses)
     print(f"PROGRESS {done} {total}", flush=True)
     if not jobs:
         return
@@ -192,42 +202,42 @@ def run_plus():
     # editor, the desktop) hold VRAM too, and on Windows running out spills silently into system memory,
     # several times slower. Measured on a 2176x1664 part: 19.8 GiB reserved at peak (17.4 allocated; the
     # allocator's fragmentation counts too, and Windows has no expandable segments), 3.3 of it the weights,
-    # plus ~1 GiB for this job's NVDEC/NVENC sessions.
-    area = (ys[0][1] - ys[0][0]) * (xs[0][1] - xs[0][0])
+    # plus ~1 GiB for this job's NVDEC/NVENC sessions, plus 0.4 GiB for the input prefetch (frames_in).
+    area = max((y1 - y0) * (x1 - x0) for (*_, parts), _j, _k in jobs for y0, y1, x0, x1 in parts)
     loaded = torch.cuda.memory_reserved() / 2**30
     free = _device_free_gib()
-    need = (max(0.0, 19.8 - loaded) * min(1.0, area / 3.62e6) + 1.0
+    need = (max(0.0, 19.8 - loaded) * min(1.0, area / 3.62e6) + 1.0 + 0.4
             + float(os.environ.get("VUZE_FVSR_MARGIN_GB", "0.5")))
     resident = free >= need and os.environ.get("VUZE_FVSR_RESIDENT", "auto") != "0"
     if resident:
         RS._offload_dit = lambda bundle, state, device: None
         RS._restore_dit = lambda bundle, state, device: None
     print(f"model loaded in {time.time() - t0:.0f}s ({a.mode}, attention {config.attn_kernel}, "
-          f"{len(parts)} part(s) of {ys[0][1] - ys[0][0]}x{xs[0][1] - xs[0][0]}, "
+          f"{len(lenses)} lens region(s) in {sum(len(ln[5]) for ln in lenses)} part(s), largest {area / 1e6:.2f} MP, "
           f"{'DiT resident' if resident else 'DiT offloaded while decoding'}: {free:.1f} GiB free, {need:.1f} needed, "
           f"{loaded:.1f} loaded)",
           flush=True)
 
     lock = threading.Lock()
     t_start = time.time()
-    for rc, j, k0 in jobs:
+    for (s, rc, (ry0, ry1, rx0, rx1), H, W, parts), j, k0 in jobs:
         y0, y1, x0, x1 = parts[j]
         vh, vw = min(y1, H) - y0, min(x1, W) - x0
         f0 = max(0, k0 * a.chunk - a.warm)
-        # decode only this lens tile (cropped inside NVDEC), frames f0..frames-1
+        # decode only this lens's region (cropped inside NVDEC), frames f0..frames-1
         r, c = rc
-        crop = f"{r * TH}x{a.height - (r + 1) * TH}x{c * TW}x{a.width - (c + 1) * TW}"
+        RH, RW = ry1 - ry0, rx1 - rx0
+        crop = f"{r * TH + ry0}x{a.height - (r * TH + ry1)}x{c * TW + rx0}x{a.width - (c * TW + rx1)}"
         dec = subprocess.Popen([a.ffmpeg, "-v", "error", "-nostdin", "-c:v", f"{a.codec}_cuvid", "-crop", crop,
-                                "-ss", f"{a.start + f0 / FPS:.6f}", "-i", a.video, "-map", f"0:v:{a.stream}",
+                                "-ss", f"{a.start + f0 / FPS:.6f}", "-i", a.video, "-map", f"0:v:{s}",
                                 "-frames:v", str(a.frames - f0), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
-        fbytes = TW * TH * 3
+        fbytes = RW * RH * 3
 
-        # bicubic-upscale only this part's region of the lens (+4 source px, so it is bit-identical to
-        # upscaling the whole lens), 8 frames at a time: whole lenses in float would add GBs of VRAM
-        sc = a.scale
-        sy0, sy1 = max(0, y0 // sc - 4), min(TH, -(-min(y1, H) // sc) + 4)
-        sx0, sx1 = max(0, x0 // sc - 4), min(TW, -(-min(x1, W) // sc) + 4)
+        # bicubic-upscale only this part's area of the region (+4 source px, so it is bit-identical to
+        # upscaling the whole region), 8 frames at a time: whole lenses in float would add GBs of VRAM
+        sy0, sy1 = max(0, y0 // sc - 4), min(RH, -(-min(y1, H) // sc) + 4)
+        sx0, sx1 = max(0, x0 // sc - 4), min(RW, -(-min(x1, W) // sc) + 4)
         oy, ox = y0 - sc * sy0, x0 - sc * sx0
 
         def upscale(frames: np.ndarray) -> torch.Tensor:
@@ -238,19 +248,52 @@ def run_plus():
             x = torch.nn.functional.pad(x, (0, (x1 - x0) - vw, 0, (y1 - y0) - vh), mode="replicate")
             return (x / 127.5 - 1.0).clamp_(-1, 1).to(torch.bfloat16)
 
-        def frames_in(n_per=32):
-            got = 0
-            while got < a.frames - f0:
-                batch = []
-                for _ in range(min(n_per, a.frames - f0 - got)):
-                    b = dec.stdout.read(fbytes)
-                    if len(b) < fbytes:
-                        raise RuntimeError(f"decode ended at frame {f0 + got + len(batch)}")
-                    batch.append(np.frombuffer(b, np.uint8).reshape(TH, TW, 3))
-                got += len(batch)
-                fr = np.stack(batch)
-                x = torch.cat([upscale(fr[i:i + 8]).cpu() for i in range(0, len(fr), 8)])
-                yield x.permute(1, 0, 2, 3)[None]                                   # [1,3,n,h,w] bf16
+        def frames_in(n_per=16):
+            """Decoded, upscaled input in batches, prepared ahead on a background thread (and its own CUDA
+            stream) so the model never waits for the decoder. Same tensors as preparing them in line."""
+            q: queue.Queue = queue.Queue(maxsize=2)
+            stop = threading.Event()
+
+            def put(item):
+                while not stop.is_set():
+                    try:
+                        q.put(item, timeout=0.5)
+                        return
+                    except queue.Full:
+                        pass
+
+            def produce():
+                side = torch.cuda.Stream()
+                try:
+                    got = 0
+                    while got < a.frames - f0 and not stop.is_set():
+                        batch = []
+                        for _ in range(min(n_per, a.frames - f0 - got)):
+                            b = dec.stdout.read(fbytes)
+                            if len(b) < fbytes:
+                                raise RuntimeError(f"decode ended at frame {f0 + got + len(batch)}")
+                            batch.append(np.frombuffer(b, np.uint8).reshape(RH, RW, 3))
+                        got += len(batch)
+                        fr = np.stack(batch)
+                        with torch.cuda.stream(side):
+                            x = torch.cat([upscale(fr[i:i + 8]).cpu() for i in range(0, len(fr), 8)])
+                        put(x.permute(1, 0, 2, 3)[None])                              # [1,3,n,h,w] bf16
+                    put(None)
+                except BaseException as e:  # noqa: BLE001  (re-raised by the consumer)
+                    put(e)
+
+            th = threading.Thread(target=produce, daemon=True)
+            th.start()
+            try:
+                while True:
+                    item = q.get()
+                    if item is None:
+                        return
+                    if isinstance(item, BaseException):
+                        raise item
+                    yield item
+            finally:
+                stop.set()
 
         class Writer:
             """Receives decoded segments from the runner; a background thread feeds the encoders, so
@@ -289,7 +332,7 @@ def run_plus():
                     err = proc.stderr.read().decode(errors="replace")
                     if proc.wait() != 0:
                         raise RuntimeError(f"encode failed: {err}")
-                    os.replace(tmp, part_path(rc, j, cur))
+                    os.replace(tmp, part_path(s, rc, j, cur))
                     with lock:
                         done += 1
                         print(f"PROGRESS {done} {total} {time.time() - t_start:.0f}", flush=True)
@@ -303,8 +346,8 @@ def run_plus():
                             if proc is not None:
                                 finish()
                             cur, proc = k, None
-                            if not part_path(rc, j, k).exists():
-                                tmp = part_path(rc, j, k).with_suffix(".part.mkv")
+                            if not part_path(s, rc, j, k).exists():
+                                tmp = part_path(s, rc, j, k).with_suffix(".part.mkv")
                                 proc = _encoder(tmp, vw, vh)
                         if proc is not None:
                             proc.stdin.write(np.ascontiguousarray(fr).tobytes())
