@@ -38,6 +38,7 @@ class VirtualPair:
     grid_L: torch.Tensor     # (1,H,W,2) grid into the stream frame of the left cam
     grid_R: torch.Tensor
     valid: torch.Tensor      # (H,W) both cams see this rectified pixel
+    valid_R: torch.Tensor    # (1,1,H,W) float: the right cam sees this rectified pixel (for checking matches)
     stream_L: int
     stream_R: int
     beta: torch.Tensor       # (W,)
@@ -80,6 +81,7 @@ def build_pairs(rig: Rig, px_per_deg: float = 6.0) -> list[VirtualPair]:
             CL=torch.as_tensor(CA, device=DEV, dtype=torch.float32), baseline=base,
             facing_deg=math.degrees(math.atan2(f[0], f[2])), beta_max=beta_max, psi_max=psi_max,
             grid_L=to_grid(gxa, gya)[None], grid_R=to_grid(gxb, gyb)[None], valid=(va * vb) > 0,
+            valid_R=vb.float()[None, None],
             stream_L=ca.stream, stream_R=cb.stream, beta=beta.float(), psi=psi.float()))
     return pairs
 
@@ -201,9 +203,16 @@ def pair_disparities(pairs: list[VirtualPair], streams: list[torch.Tensor], iter
         ys = torch.arange(H, device=DEV).float()[:, None].expand(H, W)
         gx = (xs + f_lr[0] + 0.5) / W * 2 - 1
         gy = (ys + f_lr[1] + 0.5) / H * 2 - 1
-        back = F.grid_sample(f_rl[None], torch.stack([gx, gy], -1)[None], align_corners=False)[0]
+        g = torch.stack([gx, gy], -1)[None]
+        back = F.grid_sample(f_rl[None], g, align_corners=False)[0]
         err = torch.sqrt((f_lr[0] + back[0]) ** 2 + (f_lr[1] + back[1]) ** 2)
         conf = torch.exp(-(err / 1.5) ** 2) * p.valid
+        # The match must land inside the right lens's own image. Outside it the rectified image holds the
+        # black beyond its image circle or another lens's tile; RAFT can match into that consistently in
+        # both directions (so the check above passes) with a huge, false disparity. Typical at the edge of a
+        # between-pairs view (lens axes ~90 deg apart), where it put a surface a few cm from the rig and,
+        # being nearest, it won over the correct pairs: a smeared streak across a face.
+        conf = conf * F.grid_sample(p.valid_R, g, mode="bilinear", padding_mode="zeros", align_corners=False)[0, 0]
         conf = conf * (f_lr[0] < 0.5).float()          # negative disparity = behind the cameras: reject
         out.append(PairDepth(p, L, disp, conf, f_lr[1]))
     return out
@@ -251,18 +260,24 @@ def fuse_range_pano(pds: list[PairDepth], width: int = 1024, far_mm: float = 50_
         idx = (iy * width + ix).flatten()
         inv = (1000.0 / r).flatten()                    # blend in inverse depth (1/m)
         keep = w > 1e-3
-        samples.append((idx[keep], inv[keep], w[keep]))
+        # may vote for the nearest surface (below): a reliable match within +-30 deg of the pair's facing.
+        # Neighbouring pairs (45 deg apart) overlap, so every direction has voters. (Gating on the blend
+        # weight instead, w > 0.3, left 11-15 deg gaps between pairs where near objects were averaged with
+        # the background behind them; the depth edge then jumped at the gaps' fixed longitudes, a straight
+        # step in silhouettes, and the gaps' edges were speckled.)
+        ok = ((conf.flatten() > 0.3) & (dl.abs().flatten() < math.radians(30)))[keep]
+        samples.append((idx[keep], inv[keep], w[keep], ok))
     # z-buffer: the panorama is seen from the rig centre, so in each direction the *nearest* reliable
     # surface wins. Pairs off to the side can see background behind a near object (a hand, an arm);
     # averaging them in would put the object at a mid depth and make it ghost.
     near = torch.zeros(height * width, device=DEV)
-    for idx, inv, w in samples:
-        near.scatter_reduce_(0, idx[w > 0.3], inv[w > 0.3], reduce="amax")
+    for idx, inv, w, ok in samples:
+        near.scatter_reduce_(0, idx[ok], inv[ok], reduce="amax")
     near = near.view(1, 1, height, width)
     near = F.max_pool2d(-F.max_pool2d(near, 3, 1, 1), 3, 1, 1).neg()     # closing: tolerate splat gaps
     near = torch.minimum(near, F.max_pool2d(-F.max_pool2d(-near, 3, 1, 1), 3, 1, 1))  # opening: drop lone speckles
     near = near.flatten()
-    for idx, inv, w in samples:
+    for idx, inv, w, _ in samples:
         ratio = inv / near[idx].clamp(min=1e-6)
         # well behind the nearest surface (< ~half its inverse depth): background seen past a near object.
         # Small disagreements between pairs about the *same* surface are averaged, not gated, so the
