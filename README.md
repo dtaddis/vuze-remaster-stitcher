@@ -2,6 +2,12 @@
 
 Re-stitches and remasters footage from the Vuze and Vuze+ 3D 360 cameras (8 lenses, 4 stereo pairs) into a 360 over-under or VR180 side-by-side equirect video, with a depth-based stereo stitch and optional open-source video super-resolution (FlashVSR+, FlashVSR, Real-ESRGAN). It runs locally, in the browser, on an NVIDIA GPU. See [PLAN.md](PLAN.md) for the roadmap.
 
+![The London Eye from the South Bank: a VR180 side-by-side frame stitched by VRS from a Vuze clip](docs/images/london-eye-vr180.jpg)
+
+![Big Ben from across the Thames: a VR180 side-by-side frame stitched by VRS](docs/images/big-ben-vr180.jpg)
+
+*Frames from a 2017 Vuze walk along the South Bank, re-stitched with the depth-based stitch (left eye on the left, right eye on the right).*
+
 Requirements: Windows, an NVIDIA GPU (24 GB for the FlashVSR+ upscaler), ffmpeg with NVENC (looked up in `C:\Program Files\ffmpeg\bin`, `VUZE_FFMPEG_DIR` or `PATH`; e.g. a full build from [gyan.dev](https://www.gyan.dev/ffmpeg/builds/)) and [uv](https://docs.astral.sh/uv/) (the installer offers to install it).
 
 ## Install and run
@@ -23,6 +29,8 @@ uv run python -m editor
 The editor opens at http://127.0.0.1:8180.
 
 ## Editor
+
+![The VRS editor with the London Eye project open](docs/images/editor.jpg)
 
 - **Library** (left) has two tabs:
   - **Clips**: Vuze and Vuze+ clips found under the library folders (default `H:\Photos1`; change them with **Folders…**). A clip counts as Vuze footage if it has a calibration file (`VUZ*.yml` / `VZP*.yml`) or the camera's `.CSV` log next to it.
