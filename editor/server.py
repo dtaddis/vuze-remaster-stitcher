@@ -25,6 +25,7 @@ from fastapi.staticfiles import StaticFiles
 from vuze.ffmpeg import video_info
 from vuze.video import default_codec
 from vuze.pipeline import (REFINED_DIR, Cancelled, Clip, FramePreview, KeyframeIndex, Paused, RenderSettings,
+                           release_gpu,
                            find_clips, native_eye_width, output_name,
                            proxy_settings, render, resolve_calib, still)
 from vuze import flashvsr
@@ -332,6 +333,8 @@ class Jobs:
                 except Exception as e:  # noqa: BLE001 - report any failure to the UI
                     traceback.print_exc()
                     job.update(status="error", message=str(e)[-600:])
+                finally:
+                    release_gpu()                 # a paused (or finished) render leaves the GPU free
             job["finished"] = time.time()
             if job["kind"] == "render":
                 self.save()

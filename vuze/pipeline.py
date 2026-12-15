@@ -617,6 +617,22 @@ def still(clip_video: str, calib: str, t: float, s: RenderSettings,
 _STILL_CACHE: dict = {}
 
 
+def release_gpu():
+    """Hand the GPU memory back to the system: drop the cached still stitchers and upscaler, collect the
+    render's stitcher if a reference cycle (or the stopping exception's traceback) still holds it, and
+    empty torch's allocator cache, which otherwise keeps every freed block for reuse. For when a render
+    stops (done, paused, cancelled or failed), so a paused job leaves the GPU free for other work."""
+    import gc
+    from . import sr
+    with GPU_LOCK:
+        _STILL_CACHE.clear()
+        sr._CACHE.clear()
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+
+
 def native_eye_width(calib: str, mode: str) -> int:
     """Eye width matching the lenses' own resolution: their focal length (pixels per radian at the lens
     centre, ~547 on Vuze, i.e. ~9.5 px per degree) spread over the eye's 180 or 360 degrees, to 16 px."""
