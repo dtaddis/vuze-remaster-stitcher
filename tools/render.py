@@ -8,6 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from vuze.pipeline import RenderSettings, find_clips, output_name, proxy_settings, render
+from vuze.power import keep_awake
 
 ap = argparse.ArgumentParser()
 ap.add_argument("video")
@@ -43,5 +44,7 @@ else:
                        stitch="hq" if a.hq else "basic", sr_model=a.sr, sr_strength=a.sr_strength,
                        ipd_mm=a.ipd, flow_refine=not a.no_flow)
 out = a.out or str(Path(__file__).resolve().parents[1] / "output" / output_name(video.stem, s))
-res = render(str(video), str(calib), out, s, progress=lambda p, m: print(f"\r{p * 100:5.1f}% {m}", end="", flush=True))
+with keep_awake():
+    res = render(str(video), str(calib), out, s,
+                 progress=lambda p, m: print(f"\r{p * 100:5.1f}% {m}", end="", flush=True))
 print("\n", res["path"])

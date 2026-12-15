@@ -796,6 +796,30 @@ $("#folders").addEventListener("close", async () => {
 });
 
 // ------------------------------------------------------------------------------------------
+// quit
+// ------------------------------------------------------------------------------------------
+$("#quitBtn").addEventListener("click", async () => {
+  try { S.jobs = await api("GET", "/api/jobs"); } catch { /* use what we have */ }
+  const renders = S.jobs.filter(j => j.kind === "render" && ["running", "pausing", "queued"].includes(j.status)).length;
+  const msg = renders
+    ? `Quit VRS?\n\n${renders} render${renders > 1 ? "s are" : " is"} in progress or queued. Running renders pause after the current frame and Resume carries on where they stopped next time you start VRS.`
+    : "Quit VRS?";
+  if (!confirm(msg)) return;
+  clearTimeout(pollTimer);
+  const r = await api("POST", "/api/quit").catch(() => ({ pausing: 0 }));
+  const box = document.createElement("div");
+  box.className = "quit-screen";
+  box.innerHTML = `<h2>Vuze Remaster Stitcher</h2><p id="quitMsg">${r.pausing ? "Pausing renders after the current frame…" : "Closing…"}</p>`;
+  document.body.replaceChildren(box);
+  for (;;) {                                   // wait for the server to go away
+    await new Promise(res => setTimeout(res, 500));
+    try { await fetch("/api/ping", { cache: "no-store" }); } catch { break; }
+  }
+  $("#quitMsg").textContent = "VRS has closed. You can close this tab. Start it again with run.bat.";
+  window.close();                              // works only if a script opened the tab; harmless otherwise
+});
+
+// ------------------------------------------------------------------------------------------
 (async function init() {
   loadModels();
   await loadClips();

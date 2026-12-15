@@ -9,6 +9,7 @@ import os
 import queue
 import re
 import shutil
+import signal
 import subprocess
 import threading
 import time
@@ -27,6 +28,7 @@ from vuze.pipeline import (REFINED_DIR, Cancelled, Clip, FramePreview, KeyframeI
                            find_clips, native_eye_width, output_name,
                            proxy_settings, render, resolve_calib, still)
 from vuze import flashvsr
+from vuze.power import keep_awake
 from vuze.sr import available_models
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -177,6 +179,7 @@ class Jobs:
         self.cancels: dict[str, threading.Event] = {}
         self.pauses: dict[str, threading.Event] = {}
         self.lock = threading.RLock()
+        self.closing = False                  # set by Quit: start nothing new
         self.queues = {"render": queue.Queue(), "proxy": queue.Queue()}
         self._load()
         for q in self.queues.values():
@@ -269,12 +272,27 @@ class Jobs:
             shutil.rmtree(PARTS / jid, ignore_errors=True)
             self.save()
 
+    def close(self, timeout: float = 90.0):
+        """For Quit: start nothing new, pause running renders after their current frame (so the frames done
+        are kept and Resume carries on next time), drop preview builds, and wait for them to stop."""
+        self.closing = True
+        for jid, j in list(self.jobs.items()):
+            if j["status"] == "running":
+                if j["kind"] == "render":
+                    self.pause(jid)
+                else:
+                    self.cancels[jid].set()
+        end = time.time() + timeout
+        while time.time() < end and any(j["status"] in ("running", "pausing") for j in self.jobs.values()):
+            time.sleep(0.25)
+        self.save()
+
     def _worker(self, q: queue.Queue):
         while True:
             jid = q.get()
             job = self.jobs.get(jid)
-            if job is None or job["status"] != "queued":
-                continue                          # cancelled or paused while it waited
+            if job is None or job["status"] != "queued" or self.closing:
+                continue                          # cancelled or paused while it waited, or the app is quitting
             try:
                 ensure_library()
                 clip = lib.get(job["clip_id"])
@@ -290,29 +308,30 @@ class Jobs:
                     job.update(progress=p)
                 else:
                     job.update(progress=p, message=m)
-            try:
-                if job["kind"] == "proxy":
-                    calib = preview_calib(clip)
-                    r = render(clip.video, calib, out, settings, progress=prog, cancel=self.cancels[jid])
-                else:
-                    calib = resolve_calib(clip, settings.calib_refine, progress=prog)
-                    r = render(clip.video, calib, out, settings, progress=prog, cancel=self.cancels[jid],
-                               pause=self.pauses[jid], parts_dir=PARTS / jid)
-                job.update(status="done", progress=1.0)
-                if job["kind"] == "proxy" and r["seconds"] > 5:
-                    st = state()
-                    st["proxy_fps"] = round(0.5 * st.get("proxy_fps", r["frames"] / r["seconds"])
-                                            + 0.5 * r["frames"] / r["seconds"], 1)
-                    save_json(STATE_FILE, st)
-            except Paused as e:
-                job.update(status="paused", progress=min(job["progress"], 0.999),
-                           message=f"paused at frame {e.done} of {e.total}")
-            except Cancelled:
-                job.update(status="cancelled", message="cancelled")
-                shutil.rmtree(PARTS / jid, ignore_errors=True)
-            except Exception as e:  # noqa: BLE001 - report any failure to the UI
-                traceback.print_exc()
-                job.update(status="error", message=str(e)[-600:])
+            with keep_awake():
+                try:
+                    if job["kind"] == "proxy":
+                        calib = preview_calib(clip)
+                        r = render(clip.video, calib, out, settings, progress=prog, cancel=self.cancels[jid])
+                    else:
+                        calib = resolve_calib(clip, settings.calib_refine, progress=prog)
+                        r = render(clip.video, calib, out, settings, progress=prog, cancel=self.cancels[jid],
+                                   pause=self.pauses[jid], parts_dir=PARTS / jid)
+                    job.update(status="done", progress=1.0)
+                    if job["kind"] == "proxy" and r["seconds"] > 5:
+                        st = state()
+                        st["proxy_fps"] = round(0.5 * st.get("proxy_fps", r["frames"] / r["seconds"])
+                                                + 0.5 * r["frames"] / r["seconds"], 1)
+                        save_json(STATE_FILE, st)
+                except Paused as e:
+                    job.update(status="paused", progress=min(job["progress"], 0.999),
+                               message=f"paused at frame {e.done} of {e.total}")
+                except Cancelled:
+                    job.update(status="cancelled", message="cancelled")
+                    shutil.rmtree(PARTS / jid, ignore_errors=True)
+                except Exception as e:  # noqa: BLE001 - report any failure to the UI
+                    traceback.print_exc()
+                    job.update(status="error", message=str(e)[-600:])
             job["finished"] = time.time()
             if job["kind"] == "render":
                 self.save()
@@ -337,6 +356,10 @@ class Tasks:
             task.update(progress=float(p), message=m)
 
         def run():
+            with keep_awake():
+                run_task()
+
+        def run_task():
             try:
                 if lock is not None and not lock.acquire(blocking=False):
                     task["message"] = "waiting for the previous still to finish"
@@ -364,6 +387,14 @@ class Tasks:
         if tid in self.cancels:
             self.cancels[tid].set()
 
+    def close(self, timeout: float = 15.0):
+        for tid, t in list(self.tasks.items()):
+            if t["status"] == "running":
+                self.cancel(tid)
+        end = time.time() + timeout
+        while time.time() < end and any(t["status"] == "running" for t in self.tasks.values()):
+            time.sleep(0.25)
+
 
 # ----------------------------------------------------------------------------------------------
 # app
@@ -372,6 +403,8 @@ app = FastAPI(title="Vuze Remaster Stitcher")
 lib = Library()
 jobs = Jobs()
 tasks = Tasks()
+SERVER = None                           # the uvicorn.Server, set by editor/__main__.py so Quit can stop it
+_quitting = threading.Event()
 _HEAVY_STILL = threading.Lock()        # depth / FlashVSR stills one at a time (a FlashVSR still needs ~20 GB)
 
 
@@ -748,6 +781,30 @@ def resume_job(jid: str):
 @app.post("/api/jobs/{jid}/dismiss")
 def dismiss_job(jid: str):
     jobs.dismiss(jid)
+    return {"ok": True}
+
+
+@app.post("/api/quit")
+def quit_app():
+    """Close VRS: running renders pause (they resume where they stopped next time), then the server exits."""
+    if not _quitting.is_set():
+        _quitting.set()
+        pausing = sum(j["status"] == "running" and j["kind"] == "render" for j in jobs.jobs.values())
+
+        def stop():
+            tasks.close()
+            jobs.close()
+            if SERVER is not None:
+                SERVER.should_exit = True
+            else:                       # started some other way (e.g. the uvicorn command): Ctrl+C ourselves
+                signal.raise_signal(signal.SIGINT)
+        threading.Thread(target=stop, daemon=True).start()
+        return {"ok": True, "pausing": pausing}
+    return {"ok": True, "pausing": 0}
+
+
+@app.get("/api/ping")
+def ping():
     return {"ok": True}
 
 
