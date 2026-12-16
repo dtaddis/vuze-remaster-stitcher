@@ -11,10 +11,12 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from vuze.pipeline import RenderSettings, still
+from vuze.profiles import adjacent
 
 SRC = r"H:\Photos1\2017_07_30 Vuze WBF Day 3\HET_0001\HET_0001.MP4"
 ap = argparse.ArgumentParser()
 ap.add_argument("--video", default=SRC)
+ap.add_argument("--calib", help="override automatic camera calibration")
 ap.add_argument("--t", type=float, default=31.0)
 ap.add_argument("--mode", default="180")
 ap.add_argument("--eye-width", type=int, default=4096)
@@ -26,7 +28,9 @@ ap.add_argument("--crop", action="append", default=[], help="x,y,w,h in left-eye
 ap.add_argument("--out", default="work/hq/still")
 a = ap.parse_args()
 
-cal = next(p for p in Path(a.video).parent.glob("*.yml") if p.name[:3].upper() in ("VUZ", "VZP"))
+cal = a.calib or adjacent(Path(a.video))
+if not cal:
+    sys.exit("no calibration file found; pass --calib")
 s = RenderSettings(mode=a.mode, eye_width=a.eye_width, yaw=a.yaw, pitch=a.pitch,
                    stitch="basic" if a.basic else "hq", sr_model=a.sr, flow_refine=not a.no_flow,
                    native_pair=a.native_pair)

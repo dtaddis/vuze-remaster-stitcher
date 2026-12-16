@@ -227,6 +227,12 @@ def solve(rig: Rig, M: dict, progress=None) -> tuple[_Model, dict]:
     return model, stats
 
 
+@torch.no_grad()
+def corrections(model: _Model) -> dict:
+    return {str(i): {"rot": model.w[i].detach().tolist(), "dc": model.dc[i].detach().tolist(),
+                     "fs": math.exp(float(model.ls[i]))} for i in range(8)}
+
+
 def refine(video: str, base_calib: str, out_json: str | Path, n_frames: int = 8,
            progress=None, log=print, matches: dict | None = None) -> dict:
     """Refine base_calib against the footage; writes out_json and returns its content."""
@@ -236,8 +242,7 @@ def refine(video: str, base_calib: str, out_json: str | Path, n_frames: int = 8,
     model, stats = solve(rig, M, progress)
     stats["seconds"] = round(time.time() - t0, 1)
     data = {"base": str(Path(base_calib).resolve()),
-            "cams": {str(i): {"rot": model.w[i].detach().tolist(), "dc": model.dc[i].detach().tolist(),
-                              "fs": math.exp(float(model.ls[i]))} for i in range(8)},
+            "cams": corrections(model),
             "stats": stats}
     out_json = Path(out_json)
     out_json.parent.mkdir(parents=True, exist_ok=True)

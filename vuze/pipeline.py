@@ -136,12 +136,14 @@ _CALIB_LOCK = threading.Lock()
 
 
 def resolve_calib(clip: Clip, mode: str = "auto", progress: Callable[[float, str], None] | None = None) -> str:
-    """Calibration to render clip with. mode: "auto" refines from the footage only when the calibration is
-    not the camera's own, "on" always refines, "off" never. Refinements are cached in work/calib."""
+    """Auto uses a validated camera profile if available and refines borrowed rigs per clip."""
     if clip.calib is None:
         raise ValueError("no calibration available for this clip")
-    if mode == "off" or (mode == "auto" and clip.calib_source == "own"):
+    if mode == "off":
         return clip.calib
+    if mode == "auto" and clip.calib_source == "own":
+        from . import profiles
+        return profiles.applied(clip) or clip.calib
     out = REFINED_DIR / f"{clip.id}.json"
     with _CALIB_LOCK:
         if out.exists():
@@ -184,8 +186,7 @@ class RenderSettings:
                                  # (hq only): upscale the native views before stitching
     sr_strength: float = 0.8
     decode_half: bool = False    # decode at half resolution (previews, basic stitch only)
-    calib_refine: str = "auto"   # "auto" (refine from the footage when the camera's own calibration is
-                                 # missing) | "on" (always) | "off"
+    calib_refine: str = "auto"   # profile or factory, per-clip for borrowed | "on" per-clip | "off" factory
     native_pair: bool = False    # older jobs and CLI calls keep full ODS unless explicitly enabled
 
     def hq_options(self):

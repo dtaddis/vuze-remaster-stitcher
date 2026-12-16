@@ -7,7 +7,8 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from vuze.pipeline import RenderSettings, find_clips, output_name, proxy_settings, render
+from vuze.pipeline import RenderSettings, output_name, proxy_settings, render
+from vuze.profiles import adjacent
 from vuze.power import keep_awake
 
 ap = argparse.ArgumentParser()
@@ -35,7 +36,7 @@ if a.codec is None:
     a.codec = default_codec()
 
 video = Path(a.video)
-calib = a.calib or next((p for p in sorted(video.parent.glob("*.yml")) if p.name[:3].upper() in ("VUZ", "VZP")), None)
+calib = a.calib or adjacent(video)
 if calib is None:
     sys.exit("no calibration file found; pass --calib")
 if a.proxy:

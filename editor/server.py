@@ -28,7 +28,7 @@ from vuze.pipeline import (REFINED_DIR, Cancelled, Clip, FramePreview, KeyframeI
                            release_gpu,
                            find_clips, native_eye_width, output_name,
                            proxy_settings, render, resolve_calib, still)
-from vuze import flashvsr
+from vuze import flashvsr, profiles
 from vuze.power import keep_awake
 from vuze.sr import available_models
 
@@ -318,7 +318,11 @@ class Jobs:
                         calib = preview_calib(clip)
                         r = render(clip.video, calib, out, settings, progress=prog, cancel=self.cancels[jid])
                     else:
-                        calib = resolve_calib(clip, settings.calib_refine, progress=prog)
+                        # Keep the same lens corrections across pause/resume, even after a profile rebuild.
+                        calib = job.get("render_calib")
+                        if not calib:
+                            calib = resolve_calib(clip, settings.calib_refine, progress=prog)
+                            self._set(job, render_calib=calib)
                         r = render(clip.video, calib, out, settings, progress=prog, cancel=self.cancels[jid],
                                    pause=self.pauses[jid], parts_dir=PARTS / jid)
                     job.update(status="done", progress=1.0)
@@ -458,6 +462,8 @@ def get_clip(cid: str):
     return {**asdict(c), "info": info, "settings": clip_settings(cid),
             "has_proxy": proxy_path(cid).exists(),
             "proxy_eta": nframes / max(1.0, float(state().get("proxy_fps", 55.0))),
+            "profile_serial": profiles.serial(c),
+            "profile": (profiles.lookup(c) or {}).get("stats"),
             "calib_refined": (REFINED_DIR / f"{cid}.json").exists()}
 
 
@@ -567,6 +573,22 @@ def calibrate(cid: str):
         out = resolve_calib(c, "on", progress=cal_prog)
         return {"path": out, "stats": load_json(Path(out), {}).get("stats")}
     return tasks.start("calibrate", work)
+
+
+@app.post("/api/clips/{cid}/profile")
+def build_profile(cid: str):
+    c = lib.get(cid)
+    candidates = list(lib.clips.values())
+
+    def work(prog, cancel):
+        def report(f, m):
+            if cancel.is_set():
+                raise Cancelled()
+            prog(f, m)
+        with keep_awake():
+            data = profiles.build(c, candidates, report)
+        return {"serial": data["serial"], "stats": data["stats"], "clips": len(data["training"])}
+    return tasks.start("profile", work)
 
 
 @app.get("/api/tasks/{tid}")

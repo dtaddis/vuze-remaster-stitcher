@@ -196,8 +196,14 @@ function syncInspector() {
   $("#calibRefine").value = st.calib_refine || "auto";
   if (S.clip) {
     const borrowed = S.clip.calib_source !== "own", refine = (st.calib_refine || "auto");
-    $("#calibSrc").textContent = `${S.clip.camera} · ` + (borrowed ? "borrowed calibration" : "own calibration") +
-      (S.clip.calib_refined ? " · refined ✓" : (refine === "on" || (refine === "auto" && borrowed)) ? " · refines before render" : "");
+    const p = S.clip.profile;
+    const source = refine === "on" || (refine === "auto" && borrowed)
+      ? (S.clip.calib_refined ? "clip refined ✓" : "refines before render")
+      : refine === "auto" && p ? "camera profile ✓" : borrowed ? "borrowed calibration" : "factory calibration";
+    $("#calibSrc").textContent = `${S.clip.camera} · ${source}`;
+    $("#profileRow").hidden = !S.clip.profile_serial;
+    $("#profileSrc").textContent = p ? `Validation ${p.before_px.toFixed(2)} → ${p.after_px.toFixed(2)} px` : S.clip.profile_serial || "";
+    $("#profileSrc").title = S.clip.profile_serial || "";
   }
   updateTrack();
 }
@@ -253,23 +259,37 @@ $("#ipd").addEventListener("input", e => setSetting({ ipd_mm: parseFloat(e.targe
 $("#nativePair").addEventListener("change", e => setSetting({ native_pair: e.target.checked }));
 $("#flowRefine").addEventListener("change", e => setSetting({ flow_refine: e.target.checked }));
 $("#calibRefine").addEventListener("change", e => setSetting({ calib_refine: e.target.value }));
-$("#calibBtn").addEventListener("click", async () => {
+$("#calibBtn").addEventListener("click", () => calibrate(false));
+$("#profileBtn").addEventListener("click", () => calibrate(true));
+async function calibrate(profile) {
   if (!S.clip) return;
-  const b = $("#calibBtn"), cid = S.clip.id; b.disabled = true; b.textContent = "Calibrating…";
+  const b = $(profile ? "#profileBtn" : "#calibBtn"), cid = S.clip.id, label = b.textContent;
+  $("#calibBtn").disabled = $("#profileBtn").disabled = true;
+  b.textContent = "Calibrating…";
   const bar = $("#calibBar"); bar.hidden = false; bar.firstElementChild.style.width = "0%";
   try {
-    const r = await runTask("POST", `/api/clips/${cid}/calibrate`, undefined, task => {
+    const r = await runTask("POST", `/api/clips/${cid}/${profile ? "profile" : "calibrate"}`, undefined, task => {
       b.textContent = `Calibrating… ${Math.round(task.progress * 100)}%`;
       bar.firstElementChild.style.width = (task.progress * 100) + "%"; bar.title = task.message;
     });
-    if (S.clip.id === cid) { S.clip.calib_refined = true; syncInspector(); }
     const st = r.stats || {};
+    if (profile) {
+      if (st.accepted && S.clip?.profile_serial === r.serial) {
+        S.clip.profile = (await api("GET", `/api/clips/${S.clip.id}`)).profile;
+        syncInspector();
+      }
+      alert(`Fitted ${r.serial} on ${r.clips} other clips. Median error on the validation clip went from ` +
+        `${st.before_px.toFixed(2)} to ${st.after_px.toFixed(2)} px. ` +
+        (st.accepted ? "Profile saved. Auto uses it for stills and exports." : "Validation failed. Existing calibration unchanged."));
+      return;
+    }
+    if (S.clip?.id === cid) { S.clip.calib_refined = true; syncInspector(); }
     alert(`Calibration refined from ${st.matches_used} lens-overlap matches: ` +
       `median misalignment ${(st.before_median_inliers_px ?? 0).toFixed(2)} px → ${(st.after_median_px ?? 0).toFixed(2)} px.`);
     if (P.frameMode) requestFrame();
   } catch (e) { alert(e.message); }
-  finally { b.disabled = false; b.textContent = "Calibrate now"; bar.hidden = true; }
-});
+  finally { $("#calibBtn").disabled = $("#profileBtn").disabled = false; b.textContent = label; bar.hidden = true; }
+}
 
 // ------------------------------------------------------------------------------------------
 // stills at the playhead: a = current settings (full quality), n = same stitch without upscaling at native
