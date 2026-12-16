@@ -690,7 +690,7 @@ def get_project(pid: str):
     # Give legacy projects a stable value independent of the clip's last working settings.
     st = p["settings"]
     st.setdefault("native_pair", st.get("ipd_mm", RenderSettings.ipd_mm) == RenderSettings.ipd_mm)
-    st.setdefault("layered_depth", False)
+    st.pop("layered_depth", None)  # now automatic in HQ
     st.setdefault("motion_stitch", False)
     return p | project_summary(p)
 
@@ -775,8 +775,6 @@ def make_still(cid: str, body: dict = Body(...)):
         tag = f"{s.stitch}{'_' + Path(s.sr_model).stem if (s.sr_model and s.stitch == 'hq') else ''}"
         if s.stitch == "hq" and s.native_pair and s.mode == "180" and s.yaw % 90 == s.pitch == s.roll == 0:
             tag += "_pair"
-        if s.stitch == "hq" and s.layered_depth:
-            tag += "_layers"
         name = f"{cid}_{t:.3f}_{s.mode}_{s.yaw:.1f}_{s.pitch:.1f}_{s.roll:.1f}_{s.eye_width}_{tag}.jpg"
         cv2.imwrite(str(STILLS / name), img, [cv2.IMWRITE_JPEG_QUALITY, 93])
         olds = sorted(STILLS.glob("*.jpg"), key=lambda p: p.stat().st_mtime)

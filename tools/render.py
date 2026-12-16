@@ -23,7 +23,7 @@ ap.add_argument("--start", type=float, default=0); ap.add_argument("--end", type
 ap.add_argument("--codec", help="av1 (default where the GPU encodes it) | hevc | h264"); ap.add_argument("--bits", type=int, default=10)
 ap.add_argument("--cq", type=int, default=18)
 ap.add_argument("--hq", action="store_true", help="depth-based ODS stitch with optical-flow seams")
-ap.add_argument("--layered-depth", action="store_true", help="test two depths at silhouettes (implies --hq)")
+ap.add_argument("--layered-depth", action="store_true", help=argparse.SUPPRESS)  # legacy alias for HQ
 ap.add_argument("--motion-stitch", action="store_true", help="track depth and seams over time (implies --hq)")
 ap.add_argument("--native-pair", action="store_true",
                 help="use the physical stereo pair in the centre of level, 90-degree-aligned VR180 (implies --hq)")
@@ -47,7 +47,7 @@ else:
     s = RenderSettings(mode=a.mode, eye_width=a.eye_width, yaw=a.yaw, pitch=a.pitch, roll=a.roll,
                        start=a.start, end=a.end, codec=a.codec, bits=a.bits, cq=a.cq,
                        stitch="hq" if a.hq or a.native_pair or a.layered_depth or a.motion_stitch else "basic",
-                       native_pair=a.native_pair, layered_depth=a.layered_depth, motion_stitch=a.motion_stitch,
+                       native_pair=a.native_pair, motion_stitch=a.motion_stitch,
                        sr_model=a.sr, sr_strength=a.sr_strength,
                        ipd_mm=a.ipd, flow_refine=not a.no_flow)
 out = a.out or str(Path(__file__).resolve().parents[1] / "output" / output_name(video.stem, s))

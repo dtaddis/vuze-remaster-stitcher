@@ -156,7 +156,8 @@ class OdsRenderer:
             radius = max(2, round(H / 180))
             band = rows
             if layers is not None and not direct:
-                band = slice(max(0, rows.start - 2 * radius), min(H, rows.stop + 2 * radius))
+                halo = 2 * radius + 1   # two neighbourhood votes and the final 3x3 agreement
+                band = slice(max(0, rows.start - halo), min(H, rows.stop + halo))
             d, o, _ = self._rays(band, eye, cols)
             if direct:
                 cam = self.rig.cams[primary]
@@ -178,8 +179,19 @@ class OdsRenderer:
             if layers is not None:
                 from .layers import resolve
                 inner = slice(rows.start - band.start, rows.stop - band.start)
+                def eye_views(points, y, x):
+                    # Test only proposed moves, with exactly the weights, colour
+                    # calibration and sampling used for this eye in the final pass.
+                    rgb = points.new_zeros(len(self.rig.cams), 3, *points.shape[:2])
+                    weights = points.new_zeros(len(self.rig.cams), *points.shape[:2])
+                    blend = None if native is None else native[y, x]
+                    for ci, img, wt, _ in self._samples(streams, points, o[y, x], d[y, x],
+                                                       photometric, track=False, primary=primary, native=blend):
+                        rgb[ci], weights[ci] = img, wt
+                    return rgb, weights
+
                 t, visibility = resolve(layers, test_views, self.rig, self.centres, photometric,
-                                        o, d, t, radius, inner, self.wrap)
+                                        o, d, t, radius, inner, self.wrap, eye_views)
                 t, d, o = t[inner], d[inner], o[inner]
                 if native is not None:
                     native = native[inner]

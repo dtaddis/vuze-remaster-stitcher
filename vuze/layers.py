@@ -89,7 +89,26 @@ def _observe(rig, centres, streams, points, pm):
     return _agreement(torch.stack(colours), torch.stack(quality))
 
 
-def resolve(fields, streams, rig, centres, pm, o, d, t, radius, inner, wrap):
+def _verify(rgb, weights):
+    """Check the two lenses the eye actually uses, at full source resolution.
+
+    Both views agreeing on the wrong side of a silhouette can be *worse*.
+    Keep the dominant view anchored and require the secondary to move closer.
+    Inputs have shape (lens, [colour,] before/after, point).
+    """
+    top, idx = weights.topk(2, dim=0)
+    a, b = rgb.gather(0, idx[:, None].expand(-1, 3, -1, -1))
+    before, after = (a - b).abs().amax(0)
+    same = (idx[:, 0] == idx[:, 1]).all(0)
+    overlap = (top[1] > 0.03 * top[0]).all(0)
+    anchored = (a[:, 0] - a[:, 1]).abs().amax(0) < 0.025
+    accept = same & overlap & anchored & (after < 0.10) & (after + 0.01 < before)
+    mid = 0.5 * (a[:, 1] + b[:, 1])
+    blocked = _ramp((rgb[:, :, 1] - mid).abs().amax(1), 0.10, 0.24)
+    return accept, blocked
+
+
+def resolve(fields, streams, rig, centres, pm, o, d, t, radius, inner, wrap, eye_views):
     """Test both surfaces on the *eye* ray, only where the usual hit is on a depth ramp.
 
     Returns the corrected intersection and sparse per-lens visibility. A missing
@@ -127,17 +146,36 @@ def resolve(fields, streams, rig, centres, pm, o, d, t, radius, inner, wrap):
     layer = (votes < 0).long()
     ids = torch.arange(len(y), device=y.device)
     chosen = dist[layer, ids].clamp(120, 60000)
-    result = t.clone()
     u = t[y, x].reciprocal()
     delta = chosen.reciprocal() - u
     # Large depth changes can skip right across a thin structure. Limit the
     # parallax correction to ~0.4 degrees at a 32 mm offset from the eye.
     shift = 0.00022 * torch.tanh(delta / 0.00022)
-    result[y, x] = torch.where(amount > 0, (u + shift * amount).reciprocal(), t[y, x])
-    # Check the visibility prediction again at the bounded correction. Only
-    # suppress a lens when it is an outlier at both projections.
-    actual = origin + direction * result[y, x, None]
-    _, outlier = _observe(rig, centres, streams, actual[None], pm)
-    visibility = 1 - 0.95 * amount * torch.minimum(blocked[:, layer, ids], outlier[:, 0])
-    keep = (y >= inner.start) & (y < inner.stop) & (amount > 0)
-    return result, (y[keep] - inner.start, x[keep], visibility[:, keep])
+    proposal = (u + shift * amount).reciprocal()
+    # A neighbourhood vote can override an individual pixel, and bounding
+    # parallax can land between the two surfaces. Validate the final move.
+    active = torch.where((amount > 0) & (proposal != t[y, x]))[0]
+    if not active.numel():
+        return t, None
+    actual = origin[active] + direction[active] * proposal[active, None]
+    final, outlier = _observe(rig, centres, streams, actual[None], pm)
+    check = torch.stack((p[y[active], x[active]], actual))
+    raw, weights = eye_views(check, y[active], x[active])
+    accept, raw_blocked = _verify(raw, weights)
+    accept &= final[0] + 0.005 < error[2, active]
+    # Reject isolated flecks and opposite decisions inside a 3x3 patch.
+    sign = votes[active].sign()
+    yy, xx = y[active], x[active]
+    support = torch.zeros_like(t)
+    support[yy, xx] = accept.float() * sign
+    agree = _window(support[None], 1, F.avg_pool2d, wrap)[0, yy, xx] * sign
+    keep = accept & (agree > 0.5) & (yy >= inner.start) & (yy < inner.stop)
+    chosen = active[keep]
+    if not chosen.numel():
+        return t, None
+    result = t.clone()
+    yy, xx = yy[keep], xx[keep]
+    result[yy, xx] = proposal[chosen]
+    occ = torch.minimum(blocked[:, layer[chosen], chosen], outlier[:, 0, keep])
+    visibility = 1 - 0.95 * amount[chosen] * torch.minimum(occ, raw_blocked[:, keep])
+    return result, (yy - inner.start, xx, visibility)

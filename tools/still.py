@@ -22,7 +22,7 @@ ap.add_argument("--mode", default="180")
 ap.add_argument("--eye-width", type=int, default=4096)
 ap.add_argument("--yaw", type=float, default=127); ap.add_argument("--pitch", type=float, default=-5)
 ap.add_argument("--basic", action="store_true")
-ap.add_argument("--layered-depth", action="store_true", help="test two depths at silhouettes in HQ mode")
+ap.add_argument("--layered-depth", action="store_true", help=argparse.SUPPRESS)  # legacy, HQ is automatic
 ap.add_argument("--native-pair", action="store_true", help="preserve the physical stereo pair in aligned HQ VR180")
 ap.add_argument("--sr"); ap.add_argument("--no-flow", action="store_true")
 ap.add_argument("--crop", action="append", default=[], help="x,y,w,h in left-eye pixels")
@@ -34,7 +34,7 @@ if not cal:
     sys.exit("no calibration file found; pass --calib")
 s = RenderSettings(mode=a.mode, eye_width=a.eye_width, yaw=a.yaw, pitch=a.pitch,
                    stitch="basic" if a.basic else "hq", sr_model=a.sr, flow_refine=not a.no_flow,
-                   native_pair=a.native_pair, layered_depth=a.layered_depth)
+                   native_pair=a.native_pair)
 L, R = still(a.video, str(cal), a.t, s)
 np8 = lambda t: (t.clamp(0, 1).permute(1, 2, 0).cpu().numpy() * 255 + 0.5).astype(np.uint8)[..., ::-1]
 l, r = np8(L), np8(R)

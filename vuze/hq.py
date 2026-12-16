@@ -34,7 +34,7 @@ class HQOptions:
     flow_refine: bool = True         # optical-flow alignment of blended cameras after the depth warp
     occlusion: bool = False          # experimental: drop cameras whose view of a point is blocked by a nearer surface
     native_pair: bool = False        # aligned VR180 only: keep the real stereo pair in the centre
-    layered_depth: bool = False      # test foreground and background at close silhouettes
+    layered_depth: bool = True       # internal switch for comparisons with single-surface rendering
     motion_stitch: bool = False      # carry depth and lens decisions along checked motion
 
 
