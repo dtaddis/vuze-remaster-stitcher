@@ -187,6 +187,7 @@ function syncInspector() {
   $("#ipd").value = st.ipd_mm; $("#ipdLbl").textContent = `${st.ipd_mm} mm`;
   $("#flowRefine").checked = !!st.flow_refine;
   $("#layeredDepth").checked = !!st.layered_depth;
+  $("#motionStitch").checked = !!st.motion_stitch;
   const dur = S.info ? S.info.duration : null, a = st.start || 0, b = st.end ?? dur;
   const est = estimateSpeed(st), nfr = b != null ? (b - a) * S.fps : null;
   $("#speedLbl").textContent = est.fps >= 1 ? `${est.fps.toFixed(0)} fps` :
@@ -260,6 +261,7 @@ $("#ipd").addEventListener("input", e => setSetting({ ipd_mm: parseFloat(e.targe
 $("#nativePair").addEventListener("change", e => setSetting({ native_pair: e.target.checked }));
 $("#flowRefine").addEventListener("change", e => setSetting({ flow_refine: e.target.checked }));
 $("#layeredDepth").addEventListener("change", e => setSetting({ layered_depth: e.target.checked }));
+$("#motionStitch").addEventListener("change", e => setSetting({ motion_stitch: e.target.checked }));
 $("#calibRefine").addEventListener("change", e => setSetting({ calib_refine: e.target.value }));
 $("#calibBtn").addEventListener("click", () => calibrate(false));
 $("#profileBtn").addEventListener("click", () => calibrate(true));

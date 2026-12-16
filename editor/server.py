@@ -321,7 +321,12 @@ class Jobs:
                         # Keep the same lens corrections across pause/resume, even after a profile rebuild.
                         calib = job.get("render_calib")
                         if not calib:
-                            calib = resolve_calib(clip, settings.calib_refine, progress=prog)
+                            mode = settings.calib_refine
+                            # A partial render from before camera profiles used the factory
+                            # file for Auto with an owned rig. Finish it the same way.
+                            if mode == "auto" and clip.calib_source == "own" and (PARTS / jid / "segments.json").exists():
+                                mode = "off"
+                            calib = resolve_calib(clip, mode, progress=prog)
                             self._set(job, render_calib=calib)
                         r = render(clip.video, calib, out, settings, progress=prog, cancel=self.cancels[jid],
                                    pause=self.pauses[jid], parts_dir=PARTS / jid)
@@ -585,8 +590,7 @@ def build_profile(cid: str):
             if cancel.is_set():
                 raise Cancelled()
             prog(f, m)
-        with keep_awake():
-            data = profiles.build(c, candidates, report)
+        data = profiles.build(c, candidates, report)
         return {"serial": data["serial"], "stats": data["stats"], "clips": len(data["training"])}
     return tasks.start("profile", work)
 
@@ -686,6 +690,8 @@ def get_project(pid: str):
     # Give legacy projects a stable value independent of the clip's last working settings.
     st = p["settings"]
     st.setdefault("native_pair", st.get("ipd_mm", RenderSettings.ipd_mm) == RenderSettings.ipd_mm)
+    st.setdefault("layered_depth", False)
+    st.setdefault("motion_stitch", False)
     return p | project_summary(p)
 
 

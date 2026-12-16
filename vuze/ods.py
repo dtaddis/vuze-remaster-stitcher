@@ -117,7 +117,7 @@ class OdsRenderer:
     @torch.no_grad()
     def render(self, streams: list[torch.Tensor], range_pano: torch.Tensor, eye: str, iters: int = 3,
                photometric=None, detail: list[torch.Tensor] | None = None, detail_strength: float = 1.0,
-               flow_refine: bool = False, layers=None, test_views=None) -> torch.Tensor:
+               flow_refine: bool = False, layers=None, test_views=None, seam_history=None) -> torch.Tensor:
         """detail: optional per-stream SR detail layers (any resolution). Share centre-ray
         detail where views agree. Direct and flow-corrected samples use their own aligned detail.
         flow_refine: after the depth warp, align each pair of blended cameras with optical flow and
@@ -222,11 +222,16 @@ class OdsRenderer:
         Wst = torch.stack([ws[k] for k in keys])
         num = sum(imgs[k] * ws[k] for k in keys)
         out = num / Wst.sum(0).clamp(min=1e-6)
+        del num
+        bias = None
+        if seam_history is not None:
+            from .stability import visibility as track_visibility
+            seam_history[eye], bias = track_visibility(seam_history.get(eye), out, keys, Wst, self.wrap)
         if flow_refine and len(keys) > 1:
             # flow alignment only around the horizon band; near the poles every camera converges and
             # textureless ceiling/floor makes flow unreliable
             band = 1 - _smoothstep(math.radians(50), math.radians(65), self.lat.abs())[:, None]
-            self._flow_blend(out, keys, imgs, Wst * (band > 0), band, det, lens_detail)
+            self._flow_blend(out, keys, imgs, Wst * (band > 0), band, det, lens_detail, bias=bias)
         del lens_detail
         if self.lowfreq_blend and len(keys) > 1:
             correction = self._lowfreq_correction(keys, imgs, Wst)
@@ -284,7 +289,7 @@ class OdsRenderer:
         return F.interpolate(delta[None], size=(H, W), mode="bilinear", align_corners=False)[0]
 
     def _flow_blend(self, out, keys, imgs, Wst, band, det, lens_detail,
-                    max_side: int = 1024, margin: int = 64, max_flow_px: float = 40.0):
+                    max_side: int = 1024, margin: int = 64, max_flow_px: float = 40.0, bias=None):
         """Refine colour and detail in place, using the same sampling grids and seam."""
         from .depth import flow
         top_v, top_i = Wst.topk(2, dim=0)
@@ -327,6 +332,9 @@ class OdsRenderer:
                 fl = F.interpolate(fl[None], size=(h, w), mode="bilinear", align_corners=False)[0]
                 fl[0] *= w / sw; fl[1] *= h / sh
                 tb = (wb / (wa + wb).clamp(min=1e-6))
+                if bias is not None:
+                    from .stability import seam_weight
+                    tb = seam_weight(tb, bias, a, b, x0, y0, W, H)
                 gy, gx = torch.meshgrid(torch.arange(h, device=DEV, dtype=torch.float32),
                                         torch.arange(w, device=DEV, dtype=torch.float32), indexing="ij")
                 def grid(scale):

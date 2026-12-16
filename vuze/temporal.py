@@ -35,8 +35,8 @@ def _untile(t: torch.Tensor) -> torch.Tensor:
 def _warp(img: torch.Tensor, flow: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """img (N,C,H,W) sampled at x + flow (flow (N,2,H,W) in pixels of img) -> (warped, inside mask)."""
     N, _, H, W = img.shape
-    ys, xs = torch.meshgrid(torch.arange(H, device=DEV, dtype=torch.float32),
-                            torch.arange(W, device=DEV, dtype=torch.float32), indexing="ij")
+    ys, xs = torch.meshgrid(torch.arange(H, device=img.device, dtype=torch.float32),
+                            torch.arange(W, device=img.device, dtype=torch.float32), indexing="ij")
     x = xs[None] + flow[:, 0]
     y = ys[None] + flow[:, 1]
     grid = torch.stack([(x + 0.5) / W * 2 - 1, (y + 0.5) / H * 2 - 1], -1)

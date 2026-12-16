@@ -10,7 +10,7 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 
-from . import depth
+from . import depth, stability
 from .color import Photometric
 from .gpu import DEV, View
 from .ods import OdsRenderer
@@ -35,6 +35,7 @@ class HQOptions:
     occlusion: bool = False          # experimental: drop cameras whose view of a point is blocked by a nearer surface
     native_pair: bool = False        # aligned VR180 only: keep the real stereo pair in the centre
     layered_depth: bool = False      # test foreground and background at close silhouettes
+    motion_stitch: bool = False      # carry depth and lens decisions along checked motion
 
 
 class HQStitcher:
@@ -61,6 +62,8 @@ class HQStitcher:
         self.n = 0
         self.oom = 0                     # out-of-memory retries (render() stops pipelining frames after one)
         self.last_range = None
+        self.geometry_history = None  # prepare thread only
+        self.seam_history = {}        # finish thread only, keyed by eye
 
     def reset(self):
         """Forget temporal state (for an unrelated frame, e.g. an editor still at another time)."""
@@ -70,6 +73,8 @@ class HQStitcher:
             if e is not None:
                 e.prev = e.prev_guide = None
         self.ods.used = set()
+        self.geometry_history = self.last_range = None
+        self.seam_history = {}
         if self.mcf is not None:
             self.mcf.reset()
 
@@ -119,13 +124,21 @@ class HQStitcher:
         pds = depth.pair_disparities(self.pairs, streams, iters=o.raft_iters)
         if self.n % o.photometric_every == 0:
             self.pm.fit(self.rig, pds, streams, ema=0.7 if self.pm.fitted else None)
-        rng, _, *layers = depth.fuse_range_pano(pds, width=o.depth_width, layered=o.layered_depth)
+        rng, _, *extra = depth.fuse_range_pano(pds, width=o.depth_width, layered=o.layered_depth)
+        layers = extra[0] if extra else None
         del pds
         guide = self.centre.render(streams, rng, "L", photometric=self.pm)
         rng = depth.refine_range(rng, guide)
+        history = None
         if self.depth_ema is not None:
             mguide = self.motion_view.render(streams, self.motion_range, "L", photometric=self.pm)
-            inv = self.depth_ema((1000.0 / rng)[None], mguide)[0]
+            if o.motion_stitch:
+                history = stability.geometry(self.geometry_history, mguide, 1000 / rng, layers, o.depth_temporal)
+                inv = history.values[0]
+                if layers is not None:
+                    layers = history.values[1:]
+            else:
+                inv = self.depth_ema((1000.0 / rng)[None], mguide)[0]
             rng = 1000.0 / inv.clamp(min=1e-3)
         self.last_range = rng
         detail = None
@@ -151,16 +164,22 @@ class HQStitcher:
         self.n += 1
         # the colour model is refitted by reassigning its tensors, so a shallow copy is a stable snapshot
         # for renders that may still be running when the next frame refits it
-        return Prepared(streams, rng, detail, copy.copy(self.pm), layers[0] if layers else None)
+        self.geometry_history = history
+        return Prepared(streams, rng, detail, copy.copy(self.pm), layers)
 
     def _finish(self, f: "Prepared") -> tuple[torch.Tensor, torch.Tensor]:
         o = self.opts
         # Low-pass the raw lens comparisons, keeping the full-resolution source for colour.
         test_views = [F.avg_pool2d(s, 4, 2, 1) for s in f.streams] if f.layers is not None else None
+        # Publish both eyes together. A failed right eye must not advance the
+        # left eye's history when finish() retries the frame after an OOM.
+        history = self.seam_history.copy() if o.motion_stitch and o.flow_refine else None
         opts = dict(photometric=f.pm, detail=f.detail, detail_strength=o.sr_strength,
-                    flow_refine=o.flow_refine, layers=f.layers, test_views=test_views)
+                    flow_refine=o.flow_refine, layers=f.layers, test_views=test_views,
+                    seam_history=history)
         L = self.ods.render(f.streams, f.rng, "L", **opts)
         R = self.ods.render(f.streams, f.rng, "R", **opts)
+        self.seam_history = history or {}
         return L, R
 
 
