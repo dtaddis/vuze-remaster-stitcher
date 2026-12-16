@@ -8,6 +8,7 @@ import math
 from dataclasses import dataclass
 
 import torch
+import torch.nn.functional as F
 
 from . import depth
 from .color import Photometric
@@ -33,6 +34,7 @@ class HQOptions:
     flow_refine: bool = True         # optical-flow alignment of blended cameras after the depth warp
     occlusion: bool = False          # experimental: drop cameras whose view of a point is blocked by a nearer surface
     native_pair: bool = False        # aligned VR180 only: keep the real stereo pair in the centre
+    layered_depth: bool = False      # test foreground and background at close silhouettes
 
 
 class HQStitcher:
@@ -117,7 +119,8 @@ class HQStitcher:
         pds = depth.pair_disparities(self.pairs, streams, iters=o.raft_iters)
         if self.n % o.photometric_every == 0:
             self.pm.fit(self.rig, pds, streams, ema=0.7 if self.pm.fitted else None)
-        rng, _ = depth.fuse_range_pano(pds, width=o.depth_width)
+        rng, _, *layers = depth.fuse_range_pano(pds, width=o.depth_width, layered=o.layered_depth)
+        del pds
         guide = self.centre.render(streams, rng, "L", photometric=self.pm)
         rng = depth.refine_range(rng, guide)
         if self.depth_ema is not None:
@@ -148,12 +151,16 @@ class HQStitcher:
         self.n += 1
         # the colour model is refitted by reassigning its tensors, so a shallow copy is a stable snapshot
         # for renders that may still be running when the next frame refits it
-        return Prepared(streams, rng, detail, copy.copy(self.pm))
+        return Prepared(streams, rng, detail, copy.copy(self.pm), layers[0] if layers else None)
 
     def _finish(self, f: "Prepared") -> tuple[torch.Tensor, torch.Tensor]:
         o = self.opts
-        L = self.ods.render(f.streams, f.rng, "L", photometric=f.pm, detail=f.detail, detail_strength=o.sr_strength, flow_refine=o.flow_refine)
-        R = self.ods.render(f.streams, f.rng, "R", photometric=f.pm, detail=f.detail, detail_strength=o.sr_strength, flow_refine=o.flow_refine)
+        # Low-pass the raw lens comparisons, keeping the full-resolution source for colour.
+        test_views = [F.avg_pool2d(s, 4, 2, 1) for s in f.streams] if f.layers is not None else None
+        opts = dict(photometric=f.pm, detail=f.detail, detail_strength=o.sr_strength,
+                    flow_refine=o.flow_refine, layers=f.layers, test_views=test_views)
+        L = self.ods.render(f.streams, f.rng, "L", **opts)
+        R = self.ods.render(f.streams, f.rng, "R", **opts)
         return L, R
 
 
@@ -163,3 +170,4 @@ class Prepared:
     rng: torch.Tensor
     detail: list | None
     pm: Photometric
+    layers: torch.Tensor | None = None

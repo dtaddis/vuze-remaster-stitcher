@@ -769,6 +769,8 @@ def make_still(cid: str, body: dict = Body(...)):
         tag = f"{s.stitch}{'_' + Path(s.sr_model).stem if (s.sr_model and s.stitch == 'hq') else ''}"
         if s.stitch == "hq" and s.native_pair and s.mode == "180" and s.yaw % 90 == s.pitch == s.roll == 0:
             tag += "_pair"
+        if s.stitch == "hq" and s.layered_depth:
+            tag += "_layers"
         name = f"{cid}_{t:.3f}_{s.mode}_{s.yaw:.1f}_{s.pitch:.1f}_{s.roll:.1f}_{s.eye_width}_{tag}.jpg"
         cv2.imwrite(str(STILLS / name), img, [cv2.IMWRITE_JPEG_QUALITY, 93])
         olds = sorted(STILLS.glob("*.jpg"), key=lambda p: p.stat().st_mtime)

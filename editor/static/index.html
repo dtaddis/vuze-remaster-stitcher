@@ -102,6 +102,7 @@
         <p class="hint" id="pairHint"></p>
         <label class="row"><span id="ipdTitle">IPD</span><input type="range" id="ipd" min="40" max="80" step="1"><b id="ipdLbl"></b></label>
         <label class="check"><input type="checkbox" id="flowRefine"> Optical-flow seam alignment</label>
+        <label class="check" title="Test foreground and background separately against the lens images near close silhouettes. Check both eyes on a stitched still first."><input type="checkbox" id="layeredDepth"> Layered depth (experimental)</label>
       </div>
       <label class="row"><span>Calib.</span><select id="calibRefine" title="Lens calibration">
         <option value="auto">Auto (camera profile)</option><option value="on">Refine from footage</option><option value="off">Factory file only</option></select><i></i></label>

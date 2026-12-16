@@ -67,6 +67,7 @@ class OdsRenderer:
         self.theta_fade = (math.radians(float(tf[0])), math.radians(float(tf[1])))
         self.sigma, self.chunk = sigma_mm, chunk_rows
         lon0, lon1 = lon_range
+        self.wrap = math.isclose(lon1 - lon0, 2 * math.pi)
         lon = lon0 + (torch.arange(width, device=DEV, dtype=torch.float32) + 0.5) / width * (lon1 - lon0)
         lat = math.pi / 2 - (torch.arange(height, device=DEV, dtype=torch.float32) + 0.5) / height * math.pi
         self.lon, self.lat = lon, lat
@@ -116,7 +117,7 @@ class OdsRenderer:
     @torch.no_grad()
     def render(self, streams: list[torch.Tensor], range_pano: torch.Tensor, eye: str, iters: int = 3,
                photometric=None, detail: list[torch.Tensor] | None = None, detail_strength: float = 1.0,
-               flow_refine: bool = False) -> torch.Tensor:
+               flow_refine: bool = False, layers=None, test_views=None) -> torch.Tensor:
         """detail: optional per-stream SR detail layers (any resolution). Share centre-ray
         detail where views agree. Direct and flow-corrected samples use their own aligned detail.
         flow_refine: after the depth warp, align each pair of blended cameras with optical flow and
@@ -151,7 +152,12 @@ class OdsRenderer:
                 lens_detail[ci][:, rows, cols] = residual
 
         for rows, cols, direct in self._regions():
-            d, o, _ = self._rays(rows, eye, cols)
+            # Include the support of both box filters across render chunk boundaries.
+            radius = max(2, round(H / 180))
+            band = rows
+            if layers is not None and not direct:
+                band = slice(max(0, rows.start - 2 * radius), min(H, rows.stop + 2 * radius))
+            d, o, _ = self._rays(band, eye, cols)
             if direct:
                 cam = self.rig.cams[primary]
                 gx, gy, theta, valid = project_dirs(self.rig, cam, d)
@@ -165,14 +171,23 @@ class OdsRenderer:
             # the ODS eye. Cross-fading two independently projected pictures doubles edges.
             native = None
             if primary is not None:
-                native = ny[rows, None] * nx[None, cols]
+                native = ny[band, None] * nx[None, cols]
                 o = torch.lerp(o, self.centres[primary], native[..., None])
             t = self._intersect(inv, o, d)
+            visibility = None
+            if layers is not None:
+                from .layers import resolve
+                inner = slice(rows.start - band.start, rows.stop - band.start)
+                t, visibility = resolve(layers, test_views, self.rig, self.centres, photometric,
+                                        o, d, t, radius, inner, self.wrap)
+                t, d, o = t[inner], d[inner], o[inner]
+                if native is not None:
+                    native = native[inner]
             P = o + d * t[..., None]
             shp = P.shape[:2]
             e_num, e_det, e_w = torch.zeros((3,) + shp, device=DEV), torch.zeros((3,) + shp, device=DEV), torch.zeros(shp, device=DEV)
             for ci, img, w, dimg in self._samples(streams, P, o, d, photometric, extra=extra,
-                                                  primary=primary, native=native):
+                                                  primary=primary, native=native, visibility=visibility):
                 store_view(ci, rows, cols, img, w, dimg)
                 e_num += img * w; e_w += w
                 if dimg is not None:
@@ -186,7 +201,8 @@ class OdsRenderer:
                 dc = P / P.norm(dim=-1, keepdim=True)
                 c_num, c_det, c_w = torch.zeros((3,) + shp, device=DEV), torch.zeros((3,) + shp, device=DEV), torch.zeros(shp, device=DEV)
                 for ci, img, w, dimg in self._samples(streams, P, torch.zeros_like(P), dc, photometric,
-                                                      sigma=self.sigma * 0.6, extra=detail, tag="centre"):
+                                                      sigma=self.sigma * 0.6, extra=detail, tag="centre",
+                                                      visibility=visibility):
                     c_num += img * w; c_det += dimg * w; c_w += w
                 ew, cw = e_w.clamp(min=1e-6), c_w.clamp(min=1e-6)
                 diff = ((e_num / ew - c_num / cw).abs().amax(0))[None, None]
@@ -438,7 +454,7 @@ class OdsRenderer:
         return _smoothstep(-0.25, -0.08, rel)
 
     def _samples(self, streams, P, o, d, photometric=None, sigma=None, extra=None, track=True, tag="eye",
-                 primary=None, native=None):
+                 primary=None, native=None, visibility=None):
         """Yield (camera index, colour (3,h,w), weight (h,w), extra colour or None) for every camera that
         contributes; extra: optional second set of per-stream images (SR detail) sampled at the same points.
         Weights favour cameras whose centre lies close to the eye ray (little parallax error). Distances are
@@ -480,6 +496,11 @@ class OdsRenderer:
         costs = [perp * perp - qk * torch.log(e.clamp(min=1e-8)) for _, perp, *_r, e, _e0 in cand]
         best = torch.stack(costs).amin(0)
         wts = [torch.exp(-((cost - best) / s2).clamp(max=60)) * (c[5] > 0) for c, cost in zip(cand, costs)]
+        if visibility is not None:
+            # Attenuate only, so unseen lenses never gain coverage or need extra SR tiles.
+            y, x, factors = visibility
+            for c, w in zip(cand, wts):
+                w[y, x] *= factors[c[0].idx]
         if native is not None:
             # At the inner boundary only the eye's own lens may contribute, even in
             # clipped highlights. Return to normal camera selection at the outer edge.

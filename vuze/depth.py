@@ -239,8 +239,8 @@ def triangulate(pd: PairDepth, min_disp_px: float = 0.25) -> tuple[torch.Tensor,
 
 @torch.no_grad()
 def fuse_range_pano(pds: list[PairDepth], width: int = 1024, far_mm: float = 50_000.0,
-                    blend_deg: float = 30.0) -> tuple[torch.Tensor, torch.Tensor]:
-    """Splat every pair's points into a range panorama (from the rig centre). Returns range (H,W) mm and weight."""
+                    blend_deg: float = 30.0, *, layered: bool = False):
+    """Return range (H,W) mm and weight, optionally also two supported surfaces at depth edges."""
     height = width // 2
     acc = torch.zeros(height * width, device=DEV)
     wsum = torch.zeros(height * width, device=DEV)
@@ -274,8 +274,14 @@ def fuse_range_pano(pds: list[PairDepth], width: int = 1024, far_mm: float = 50_
     # surface wins. Pairs off to the side can see background behind a near object (a hand, an arm);
     # averaging them in would put the object at a mid depth and make it ghost.
     near = torch.zeros(height * width, device=DEV)
+    if layered:
+        far = torch.full_like(near, torch.inf)
     for idx, inv, w, ok in samples:
         near.scatter_reduce_(0, idx[ok], inv[ok], reduce="amax")
+        if layered:
+            # Retain background observations even when another pair sees foreground
+            # along the same centre ray. The single-surface pass below rejects them.
+            far.scatter_reduce_(0, idx[ok], inv[ok], reduce="amin")
     near = near.view(1, 1, height, width)
     near = F.max_pool2d(-F.max_pool2d(near, 3, 1, 1), 3, 1, 1).neg()     # closing: tolerate splat gaps
     near = torch.minimum(near, F.max_pool2d(-F.max_pool2d(-near, 3, 1, 1), 3, 1, 1))  # opening: drop lone speckles
@@ -291,6 +297,9 @@ def fuse_range_pano(pds: list[PairDepth], width: int = 1024, far_mm: float = 50_
     acc = acc.view(1, 1, height, width); wsum = wsum.view(1, 1, height, width)
     inv = fill_holes(acc, wsum)
     rng = 1000.0 / inv.clamp(min=1000.0 / far_mm)
+    if layered:
+        from .layers import surfaces
+        return rng[0, 0], wsum[0, 0], surfaces(near.view(height, width), far.view(height, width))
     return rng[0, 0], wsum[0, 0]
 
 
