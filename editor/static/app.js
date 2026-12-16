@@ -175,6 +175,15 @@ function syncInspector() {
     srm && srm.video ? "Video upscaler: runs over the trimmed range before stitching (slow; cached, and resumes if paused)." :
     "Single-frame upscaler: runs on every frame as it is stitched.";
   $("#stillBtn").disabled = st.stitch !== "hq" || !st.sr_model;
+  const aligned = st.mode === "180" && st.yaw % 90 === 0 && st.pitch === 0 && st.roll === 0;
+  const pairActive = st.stitch === "hq" && aligned && st.native_pair;
+  $("#nativePair").checked = !!st.native_pair;
+  $("#nativePair").disabled = st.stitch !== "hq" || !aligned;
+  $("#pairHint").textContent = st.mode !== "180" ? "Available in VR180." :
+    !aligned ? "Use Snap to lens pair and Level to enable this option." :
+    pairActive ? "The central 60° × 60° uses the camera’s eye spacing. IPD applies toward the edges." :
+    "Depth and IPD apply across the whole view.";
+  $("#ipdTitle").textContent = pairActive ? "Edge IPD" : "IPD";
   $("#ipd").value = st.ipd_mm; $("#ipdLbl").textContent = `${st.ipd_mm} mm`;
   $("#flowRefine").checked = !!st.flow_refine;
   const dur = S.info ? S.info.duration : null, a = st.start || 0, b = st.end ?? dur;
@@ -241,6 +250,7 @@ $("#stitchSeg").addEventListener("click", e => { const v = e.target.dataset.v; i
 $("#srModel").addEventListener("change", e => setSetting({ sr_model: e.target.value || null }));
 $("#srStrength").addEventListener("input", e => setSetting({ sr_strength: parseFloat(e.target.value) }));
 $("#ipd").addEventListener("input", e => setSetting({ ipd_mm: parseFloat(e.target.value) }));
+$("#nativePair").addEventListener("change", e => setSetting({ native_pair: e.target.checked }));
 $("#flowRefine").addEventListener("change", e => setSetting({ flow_refine: e.target.checked }));
 $("#calibRefine").addEventListener("change", e => setSetting({ calib_refine: e.target.value }));
 $("#calibBtn").addEventListener("click", async () => {

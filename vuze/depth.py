@@ -247,10 +247,13 @@ def fuse_range_pano(pds: list[PairDepth], width: int = 1024, far_mm: float = 50_
     samples = []
     for pd in pds:
         pts, conf = triangulate(pd)
-        r = pts.norm(dim=-1).clamp(max=far_mm)
+        # Clip range only after computing direction. A clipped norm moves distant
+        # points towards the poles (e.g. 80 m at 30 degrees landed at 53 degrees).
+        r = pts.norm(dim=-1)
         d = pts / r[..., None].clamp(min=1e-6)
         lon = torch.atan2(d[..., 0], d[..., 2])
         lat = torch.asin((-d[..., 1]).clamp(-1, 1))
+        r = r.clamp(max=far_mm)
         # weight by how centred this direction is on the pair's facing (each pair owns +-22.5 deg)
         dl = torch.remainder(lon - math.radians(pd.pair.facing_deg) + math.pi, 2 * math.pi) - math.pi
         wdir = torch.clamp(1 - dl.abs() / math.radians(22.5 + blend_deg / 2), min=0) ** 2

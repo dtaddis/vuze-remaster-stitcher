@@ -141,6 +141,7 @@ def default_settings() -> dict:
     s["eye_width"] = DEFAULT_EYE_WIDTH[s["mode"]]
     s["codec"] = default_codec()
     s["stitch"] = "hq"
+    s["native_pair"] = True
     s["sr_model"] = default_sr_model()
     return s
 
@@ -157,6 +158,8 @@ def clip_settings(cid: str) -> dict:
         if saved.get("eye_width") == {"180": 2880, "360": 3840}.get(saved.get("mode", "180")):
             saved.pop("eye_width")
     s.update({k: v for k, v in saved.items() if k in SETTING_KEYS})
+    if "native_pair" not in saved and s["ipd_mm"] != RenderSettings.ipd_mm:
+        s["native_pair"] = False  # respect a previously customised full-view IPD
     if "eye_width" not in saved:
         s["eye_width"] = DEFAULT_EYE_WIDTH.get(s["mode"], s["eye_width"])
     return s
@@ -658,6 +661,9 @@ def list_projects():
 def get_project(pid: str):
     ensure_library()
     p = load_project(pid)
+    # Give legacy projects a stable value independent of the clip's last working settings.
+    st = p["settings"]
+    st.setdefault("native_pair", st.get("ipd_mm", RenderSettings.ipd_mm) == RenderSettings.ipd_mm)
     return p | project_summary(p)
 
 
@@ -739,6 +745,8 @@ def make_still(cid: str, body: dict = Body(...)):
         frame = torch.cat([L, R], dim=2 if s.mode == "180" else 1)
         img = (frame.clamp(0, 1).permute(1, 2, 0) * 255 + 0.5).byte().cpu().numpy()[..., ::-1]
         tag = f"{s.stitch}{'_' + Path(s.sr_model).stem if (s.sr_model and s.stitch == 'hq') else ''}"
+        if s.stitch == "hq" and s.native_pair and s.mode == "180" and s.yaw % 90 == s.pitch == s.roll == 0:
+            tag += "_pair"
         name = f"{cid}_{t:.3f}_{s.mode}_{s.yaw:.1f}_{s.pitch:.1f}_{s.roll:.1f}_{s.eye_width}_{tag}.jpg"
         cv2.imwrite(str(STILLS / name), img, [cv2.IMWRITE_JPEG_QUALITY, 93])
         olds = sorted(STILLS.glob("*.jpg"), key=lambda p: p.stat().st_mtime)

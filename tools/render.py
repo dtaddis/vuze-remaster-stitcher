@@ -22,6 +22,8 @@ ap.add_argument("--start", type=float, default=0); ap.add_argument("--end", type
 ap.add_argument("--codec", help="av1 (default where the GPU encodes it) | hevc | h264"); ap.add_argument("--bits", type=int, default=10)
 ap.add_argument("--cq", type=int, default=18)
 ap.add_argument("--hq", action="store_true", help="depth-based ODS stitch with optical-flow seams")
+ap.add_argument("--native-pair", action="store_true",
+                help="use the physical stereo pair in the centre of level, 90-degree-aligned VR180 (implies --hq)")
 ap.add_argument("--sr", help="upscale model for --hq, e.g. realesrgan-x2")
 ap.add_argument("--sr-strength", type=float, default=0.8)
 ap.add_argument("--ipd", type=float, default=64.0)
@@ -33,7 +35,7 @@ if a.codec is None:
     a.codec = default_codec()
 
 video = Path(a.video)
-calib = a.calib or next(iter(sorted(video.parent.glob("VUZ*.yml"))), None)
+calib = a.calib or next((p for p in sorted(video.parent.glob("*.yml")) if p.name[:3].upper() in ("VUZ", "VZP")), None)
 if calib is None:
     sys.exit("no calibration file found; pass --calib")
 if a.proxy:
@@ -41,7 +43,8 @@ if a.proxy:
 else:
     s = RenderSettings(mode=a.mode, eye_width=a.eye_width, yaw=a.yaw, pitch=a.pitch, roll=a.roll,
                        start=a.start, end=a.end, codec=a.codec, bits=a.bits, cq=a.cq,
-                       stitch="hq" if a.hq else "basic", sr_model=a.sr, sr_strength=a.sr_strength,
+                       stitch="hq" if a.hq or a.native_pair else "basic", native_pair=a.native_pair,
+                       sr_model=a.sr, sr_strength=a.sr_strength,
                        ipd_mm=a.ipd, flow_refine=not a.no_flow)
 out = a.out or str(Path(__file__).resolve().parents[1] / "output" / output_name(video.stem, s))
 with keep_awake():

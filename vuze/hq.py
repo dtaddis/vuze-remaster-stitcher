@@ -32,13 +32,15 @@ class HQOptions:
     photometric_every: int = 15      # refit colour every N frames (EMA)
     flow_refine: bool = True         # optical-flow alignment of blended cameras after the depth warp
     occlusion: bool = False          # experimental: drop cameras whose view of a point is blocked by a nearer surface
+    native_pair: bool = False        # aligned VR180 only: keep the real stereo pair in the centre
 
 
 class HQStitcher:
     def __init__(self, rig: Rig, width: int, height: int, view: View, lon_range, opts: HQOptions = HQOptions()):
         self.rig, self.opts = rig, opts
         self.pairs = depth.build_pairs(rig, opts.depth_px_per_deg)
-        self.ods = OdsRenderer(rig, width, height, view, lon_range=lon_range, ipd_mm=opts.ipd_mm, occlusion=opts.occlusion)
+        self.ods = OdsRenderer(rig, width, height, view, lon_range=lon_range, ipd_mm=opts.ipd_mm,
+                               occlusion=opts.occlusion, native_pair=opts.native_pair)
         self.centre = OdsRenderer(rig, opts.depth_width, opts.depth_width // 2, ipd_mm=0.0)
         self.pm = Photometric(len(rig.cams))
         self.depth_ema = TemporalEMA(alpha=opts.depth_temporal, down=2) if opts.depth_temporal > 0 else None

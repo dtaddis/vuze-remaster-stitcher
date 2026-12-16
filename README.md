@@ -50,6 +50,9 @@ The editor opens at http://127.0.0.1:8180.
     - **[ ]** jump to the in / out point.
   - **Stitching**:
     - **Depth + flow** (default) estimates depth every frame and renders true omni-directional stereo, so the VR180 window can point anywhere. It also aligns lens seams with optical flow. **IPD** sets the stereo strength. **Basic (fast)** is the old real-time blend.
+    - **Use real stereo pair at centre** preserves one physical lens per eye in level VR180 views aimed at 0°, ±90° or 180°. Use **Snap to lens pair** and **Level** to align the view. The editor enables this by default, except for older settings with a customised IPD. Turn it off to use the selected IPD everywhere.
+      - Within ±30° in both yaw and elevation, colour and any upscaled detail come straight from the calibrated lens for that eye. This protects nearby silhouettes from depth errors. The camera sets the eye spacing here. From 30° to 52° the viewpoint moves smoothly to the usual depth-based stereo, where **Edge IPD** applies. The outer view still needs the full depth estimate. Objects crossing that transition can still distort.
+      - Applies to HQ stills and exports. The fast timeline preview stays on the basic stitch. Tilted, off-axis and 360° outputs automatically use full depth in HQ mode.
     - **Calib.**: *Auto* refines the lens calibration from the footage only when it is borrowed; *Refine from footage* does it for any clip (on the test clips it cut the median lens-to-lens misalignment from ~1.3 px to ~0.25 px); **Calibrate now** runs it immediately (1–2 min, cached in `work/calib/`).
     - **Stitched frame at playhead** (**Shift+S**) renders the current frame with these settings, without upscaling, at the lenses' native resolution (~1700 px per eye for VR180): seconds rather than minutes.
   - **Upscaling** (depth + flow stitch only) super-resolves the lens views 2× before stitching. **Detail** sets how much of the added detail is kept.
@@ -76,6 +79,8 @@ uv run python tools/render.py "H:\...\HET_0001\HET_0001.MP4" --mode 180 --eye-wi
 
 The defaults are VR180, 4096 per eye and AV1 (`--codec hevc` for HEVC). `--hq` selects the depth + flow stitch (`--no-flow`, `--ipd 64`). `--sr` names a model from `work/models/sr/` (`realesrgan-x2`, or the file name of any spandrel-compatible model), and `--sr-strength` scales its detail.
 
+Add `--native-pair` to `tools/render.py` (implies `--hq`) or `tools/still.py` for the direct centre. For example, use `--mode 180 --yaw -90 --pitch 0 --native-pair`. Without this flag the command line keeps the previous viewpoint model.
+
 Speed on an RTX 4090, VR180 at 3840 per eye: about 2.7 s/frame for `--hq` and 5.9 s/frame with `--sr realesrgan-x2`. The basic stitch runs at about 5 fps at 8192×4096. The HQ stitch overlaps the next frame's depth with this frame's eye rendering on a second thread (15–20% faster, same output). That holds two frames in GPU memory, so it is off for FlashVSR renders above ~24 MP (e.g. 8192×4096), where it would run out of VRAM and be 2.3× slower, and it switches off mid-render if memory runs short. `VUZE_PIPELINE=1` / `0` forces it on / off.
 
 FlashVSR runs in a separate Python environment that has it installed (by default the ComfyUI one of an `ai-remaster-pipeline` folder beside this project, with the `ComfyUI-FlashVSR_Ultra_Fast` node and `models/FlashVSR-v1.1`): set `VUZE_FLASHVSR_PYTHON` and `VUZE_FLASHVSR_COMFY` to point elsewhere.
@@ -97,3 +102,5 @@ Debug tools:
 - `tools/cam_debug.py`: per-lens contributions to a crop.
 - `tools/warp_error.py`: temporal stability for moving-camera footage.
 - `tools/flicker.py`: temporal stability for tripod footage.
+
+Run `uv run python -m unittest discover -s tests -v` to check projection, ray precision, seam blending and detail alignment. The tests use synthetic textures and the bundled camera profiles, so they need no clips or downloaded model weights.

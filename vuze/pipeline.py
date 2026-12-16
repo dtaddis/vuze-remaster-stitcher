@@ -186,10 +186,11 @@ class RenderSettings:
     decode_half: bool = False    # decode at half resolution (previews, basic stitch only)
     calib_refine: str = "auto"   # "auto" (refine from the footage when the camera's own calibration is
                                  # missing) | "on" (always) | "off"
+    native_pair: bool = False    # older jobs and CLI calls keep full ODS unless explicitly enabled
 
     def hq_options(self):
         from .hq import HQOptions
-        return HQOptions(ipd_mm=self.ipd_mm, flow_refine=self.flow_refine,
+        return HQOptions(ipd_mm=self.ipd_mm, flow_refine=self.flow_refine, native_pair=self.native_pair,
                          occlusion=os.environ.get("VUZE_OCCLUSION", "0") == "1",
                          sr_model=self.sr_model or None, sr_strength=self.sr_strength,
                          temporal_denoise=float(os.environ.get("VUZE_MCF", "0.6")))
@@ -597,7 +598,8 @@ def still(clip_video: str, calib: str, t: float, s: RenderSettings,
         raise ValueError(f"could not decode a frame at {t:.2f}s")
     with GPU_LOCK:
         streams = [nv12_to_rgb(torch.frombuffer(b, dtype=torch.uint8).to(DEV), fw, fh) for b in bufs]
-        key = (calib, s.mode, s.eye_width, s.yaw, s.pitch, s.roll, s.stitch, s.ipd_mm, s.flow_refine, s.sr_model, s.sr_strength)
+        key = (calib, s.mode, s.eye_width, s.yaw, s.pitch, s.roll, s.stitch, s.ipd_mm, s.flow_refine,
+               s.sr_model, s.sr_strength, s.native_pair)
         st = _STILL_CACHE.get(key)
         if st is None:
             prog(0.25, "loading the stitcher" + (" and its models" if s.stitch == "hq" else ""))

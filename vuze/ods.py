@@ -5,6 +5,9 @@ frame, so levelling/aiming keeps the eyes horizontal for the viewer) and travels
 direction. It is intersected with the fused 360 range panorama, and the resulting 3D point is looked
 up in the source cameras whose centres lie closest to that ray. With correct depth every camera
 agrees; with imperfect depth the nearest-camera choice keeps the error small.
+
+For level, axis-aligned VR180, native_pair can keep each physical eye in the
+centre of the view and move the ray origin to the ODS circle towards the edges.
 """
 from __future__ import annotations
 
@@ -14,7 +17,7 @@ import os
 import torch
 import torch.nn.functional as F
 
-from .gpu import DEV, TILE_H, TILE_W, View, equirect_dirs_t, project_dirs, to_grid
+from .gpu import DEV, TILE_H, TILE_W, View, project_dirs, to_grid
 from .rig import Rig
 
 
@@ -23,11 +26,31 @@ def _smoothstep(e0, e1, x):
     return t * t * (3 - 2 * t)
 
 
+def _seam_switch(weight: torch.Tensor, radius: int) -> torch.Tensor:
+    """Feather over a few output pixels when aligned views disagree.
+
+    A fixed 40–60% interval can span 75 pixels where the cameras' weights
+    change slowly. Estimate the local change over the feather diameter and
+    shrink that interval on broad seams. Keep steeper transitions intact.
+    """
+    x = weight[None, None]
+    high = F.max_pool2d(x, 2 * radius + 1, 1, radius)
+    low = -F.max_pool2d(-x, 2 * radius + 1, 1, radius)
+    half = ((high - low)[0, 0] * 0.5).clamp(1e-3, 0.1)
+    return _smoothstep(0.5 - half, 0.5 + half, weight)
+
+
 class OdsRenderer:
     FOOT_CELL = 16
+    # Preserve the middle third of an aligned VR180 view. Finish changing viewpoint
+    # before the short side of a Vuze sensor runs out (roughly 57 degrees).
+    PAIR_CORE = math.radians(30)
+    PAIR_OUTER = math.radians(52)
+
     def __init__(self, rig: Rig, width: int, height: int, view: View = View(),
                  lon_range=(-math.pi, math.pi), ipd_mm: float = 64.0, sigma_mm: float = 18.0,
-                 pole_fade=(50.0, 85.0), chunk_rows: int = 1024, occlusion: bool = True):
+                 pole_fade=(50.0, 85.0), chunk_rows: int = 1024, occlusion: bool = True,
+                 native_pair: bool = False):
         self.rig, self.width, self.height = rig, width, height
         self.occlusion = occlusion
         self.used: set[int] = set()        # cameras that contributed to any render so far
@@ -51,10 +74,37 @@ class OdsRenderer:
         self.r = ipd_mm / 2
         self.fade = (math.radians(pole_fade[0]), math.radians(pole_fade[1]))
         self.centres = torch.stack([torch.as_tensor(c.C, device=DEV, dtype=torch.float32) for c in rig.cams])
+        self.pair = None
+        if (native_pair and ipd_mm > 0 and (lon0, lon1) == (-math.pi / 2, math.pi / 2)
+                and view.yaw % 90 == 0 and view.pitch == view.roll == 0):
+            # Pair axes in camera index order are 0, -90, 180, +90. Odd = left.
+            right = 2 * (round(-view.yaw / 90) % 4)
+            self.pair = {"L": right + 1, "R": right}
 
-    def _rays(self, rows: slice, eye: str):
+    def _regions(self):
+        """Split out the direct rectangle so it needs neither ray marching nor a second SR pass.
+        Use the actual axes, also when lens_regions subsamples this renderer for a video pre-pass.
+        """
+        if self.pair is None:
+            bands = [(0, self.height, [(slice(None), False)])]
+        else:
+            def bounds(axis):
+                idx = torch.nonzero(axis.abs() <= self.PAIR_CORE).flatten()
+                return (int(idx[0]), int(idx[-1]) + 1) if idx.numel() else (0, 0)
+
+            x0, x1 = bounds(self.lon)
+            y0, y1 = bounds(self.lat)
+            middle = [(slice(0, x0), False), (slice(x0, x1), True), (slice(x1, self.width), False)]
+            bands = [(0, y0, [(slice(None), False)]), (y0, y1, middle), (y1, self.height, [(slice(None), False)])]
+        for start, stop, strips in bands:
+            for y in range(start, stop, self.chunk):
+                for cols, direct in strips:
+                    if cols.start is None or cols.start < cols.stop:
+                        yield slice(y, min(stop, y + self.chunk)), cols, direct
+
+    def _rays(self, rows: slice, eye: str, cols: slice = slice(None)):
         lat = self.lat[rows][:, None]
-        lon = self.lon[None]
+        lon = self.lon[cols][None]
         cl = torch.cos(lat)
         d_out = torch.stack([cl * torch.sin(lon), (-torch.sin(lat)).expand_as(cl * lon), cl * torch.cos(lon)], -1)
         right = torch.stack([torch.cos(lon), torch.zeros_like(lon), -torch.sin(lon)], -1).expand_as(d_out)
@@ -67,9 +117,8 @@ class OdsRenderer:
     def render(self, streams: list[torch.Tensor], range_pano: torch.Tensor, eye: str, iters: int = 3,
                photometric=None, detail: list[torch.Tensor] | None = None, detail_strength: float = 1.0,
                flow_refine: bool = False) -> torch.Tensor:
-        """detail: optional per-stream SR detail layers (any resolution). Both eyes take detail from the
-        cameras closest to the *centre* ray through the 3D point, so invented texture is identical in both
-        eyes and sits at the correct depth.
+        """detail: optional per-stream SR detail layers (any resolution). Share centre-ray
+        detail where views agree. Direct and flow-corrected samples use their own aligned detail.
         flow_refine: after the depth warp, align each pair of blended cameras with optical flow and
         morph between them across the overlap (removes residual misalignment from depth errors)."""
         inv = (1000.0 / range_pano.clamp(min=50.0))[None, None]       # inverse range (1/m), (1,1,h,w)
@@ -79,26 +128,56 @@ class OdsRenderer:
         imgs: dict[int, torch.Tensor] = {}
         ws: dict[int, torch.Tensor] = {}
         det = torch.zeros((3, H, W), device=DEV) if detail is not None and detail_strength > 0 else None
+        # Keep individual SR residuals for the final flow warp. Half precision is
+        # sufficient for the residuals, but coordinates and base colours stay float.
+        lens_detail = {} if det is not None and flow_refine else None
         conf = torch.zeros((H, W), device=DEV)      # absolute quality of the best camera per pixel
         self._wcount = {}
-        for y0 in range(0, H, self.chunk):
-            rows = slice(y0, min(H, y0 + self.chunk))
-            d, o, r = self._rays(rows, eye)
+        primary = self.pair[eye] if self.pair else None
+        extra = detail if det is not None else None
+        if primary is not None:
+            nx = _smoothstep(self.PAIR_OUTER, self.PAIR_CORE, self.lon.abs())
+            ny = _smoothstep(self.PAIR_OUTER, self.PAIR_CORE, self.lat.abs())
+
+        def store_view(ci, rows, cols, img, w, residual):
+            if ci not in imgs:
+                imgs[ci] = torch.zeros((3, H, W), device=DEV)
+                ws[ci] = torch.zeros((H, W), device=DEV)
+                if lens_detail is not None:
+                    lens_detail[ci] = torch.zeros_like(det, dtype=torch.float16)
+            imgs[ci][:, rows, cols] = img
+            ws[ci][rows, cols] = w
+            if lens_detail is not None:
+                lens_detail[ci][:, rows, cols] = residual
+
+        for rows, cols, direct in self._regions():
+            d, o, _ = self._rays(rows, eye, cols)
+            if direct:
+                cam = self.rig.cams[primary]
+                gx, gy, theta, valid = project_dirs(self.rig, cam, d)
+                img, w, ext = self._sample_camera(cam, gx, gy, theta, valid, streams, photometric, extra)
+                store_view(primary, rows, cols, img, w, ext)
+                conf[rows, cols] = valid
+                if det is not None:
+                    det[:, rows, cols] = ext
+                continue
+            # Change the origin of a single ray continuously from the physical lens to
+            # the ODS eye. Cross-fading two independently projected pictures doubles edges.
+            native = None
+            if primary is not None:
+                native = ny[rows, None] * nx[None, cols]
+                o = torch.lerp(o, self.centres[primary], native[..., None])
             t = self._intersect(inv, o, d)
             P = o + d * t[..., None]
             shp = P.shape[:2]
             e_num, e_det, e_w = torch.zeros((3,) + shp, device=DEV), torch.zeros((3,) + shp, device=DEV), torch.zeros(shp, device=DEV)
-            for ci, img, w, dimg in self._samples(streams, P, o, d, photometric, extra=detail if det is not None else None,
-                                                  tag="eye"):
-                if ci not in imgs:
-                    imgs[ci] = torch.zeros((3, H, W), device=DEV)
-                    ws[ci] = torch.zeros((H, W), device=DEV)
-                imgs[ci][:, rows] = img
-                ws[ci][rows] = w
+            for ci, img, w, dimg in self._samples(streams, P, o, d, photometric, extra=extra,
+                                                  primary=primary, native=native):
+                store_view(ci, rows, cols, img, w, dimg)
                 e_num += img * w; e_w += w
                 if dimg is not None:
                     e_det += dimg * w
-            conf[rows] = self._emax
+            conf[rows, cols] = self._emax
             if det is not None:
                 # Detail shared by both eyes: from the cameras nearest the *centre* ray through the 3D point,
                 # so invented texture is identical in L and R and sits at the right depth. Where the centre
@@ -113,7 +192,9 @@ class OdsRenderer:
                 diff = ((e_num / ew - c_num / cw).abs().amax(0))[None, None]
                 diff = F.max_pool2d(diff, 5, 1, 2)[0, 0]                  # be conservative right at the edge
                 g = torch.exp(-(diff / 0.035) ** 2)
-                det[:, rows] = g * (c_det / cw) + (1 - g) * (e_det / ew)
+                if native is not None:
+                    g = g * (1 - native)
+                det[:, rows, cols] = g * (c_det / cw) + (1 - g) * (e_det / ew)
         if self._wcount:                          # one sync per render
             ks = list(self._wcount)
             vals = torch.stack([self._wcount[k] for k in ks]).tolist()
@@ -129,10 +210,16 @@ class OdsRenderer:
             # flow alignment only around the horizon band; near the poles every camera converges and
             # textureless ceiling/floor makes flow unreliable
             band = 1 - _smoothstep(math.radians(50), math.radians(65), self.lat.abs())[:, None]
-            refined = self._flow_blend(out.clone(), keys, imgs, Wst * (band > 0))
-            out = out + (refined - out) * band[None]
+            self._flow_blend(out, keys, imgs, Wst * (band > 0), band, det, lens_detail)
+        del lens_detail
         if self.lowfreq_blend and len(keys) > 1:
-            out = out + self._lowfreq_correction(keys, imgs, Wst)
+            correction = self._lowfreq_correction(keys, imgs, Wst)
+            if primary is not None:
+                # The coarse colour pyramid can straddle the boundary of the
+                # direct region. Exclude neighbouring lenses there too.
+                correction *= (1 - ny[:, None] * nx[None])
+            out += correction
+            del correction
         # fill directions no camera sees (nadir under the rig) smoothly from their surroundings
         # Directions seen only by the outermost sensor-edge pixels of a camera (the zenith: the tile crops
         # the image circle there) get dark, purple-fringed colour; fade those into a smooth fill too.
@@ -180,7 +267,9 @@ class OdsRenderer:
         delta = torch.where(small_w.sum(0) > 1e-4, delta, torch.zeros_like(delta))
         return F.interpolate(delta[None], size=(H, W), mode="bilinear", align_corners=False)[0]
 
-    def _flow_blend(self, out, keys, imgs, Wst, max_side: int = 1024, margin: int = 64, max_flow_px: float = 40.0):
+    def _flow_blend(self, out, keys, imgs, Wst, band, det, lens_detail,
+                    max_side: int = 1024, margin: int = 64, max_flow_px: float = 40.0):
+        """Refine colour and detail in place, using the same sampling grids and seam."""
         from .depth import flow
         top_v, top_i = Wst.topk(2, dim=0)
         tb_all = top_v[1] / (top_v[0] + top_v[1]).clamp(min=1e-6)
@@ -224,61 +313,88 @@ class OdsRenderer:
                 tb = (wb / (wa + wb).clamp(min=1e-6))
                 gy, gx = torch.meshgrid(torch.arange(h, device=DEV, dtype=torch.float32),
                                         torch.arange(w, device=DEV, dtype=torch.float32), indexing="ij")
-                def warp(img, sx, sy):
-                    g = torch.stack([(sx + 0.5) / w * 2 - 1, (sy + 0.5) / h * 2 - 1], -1)[None]
-                    return F.grid_sample(img[None], g, mode="bilinear", padding_mode="border", align_corners=False)[0]
-                Iaw = warp(Ia_f, gx - tb * fl[0], gy - tb * fl[1])
-                Ibw = warp(Ib_f, gx + (1 - tb) * fl[0], gy + (1 - tb) * fl[1])
+                def grid(scale):
+                    sx, sy = gx + scale * fl[0], gy + scale * fl[1]
+                    return torch.stack([(sx + 0.5) / w * 2 - 1, (sy + 0.5) / h * 2 - 1], -1)[None]
+
+                def warp(img, g):
+                    return F.grid_sample(img[None].float(), g, mode="bilinear", padding_mode="border", align_corners=False)[0]
+
+                ga, gb = grid(-tb), grid(1 - tb)
+                Iaw, Ibw = warp(Ia_f, ga), warp(Ib_f, gb)
                 # Where the aligned cameras still disagree (disocclusion at a silhouette: one sees the person,
                 # the other the background behind its edge; flow can't match those) averaging gives a
                 # see-through ghost. There, narrow the transition to a short switch at the middle of the
                 # overlap instead (each side shows its own, parallax-correct camera).
+                mix = tb
                 if self.consensus_tau > 0:
                     dis = F.avg_pool2d((Iaw - Ibw).abs().amax(0)[None, None], 7, 1, 3)[0, 0]
                     agree = torch.exp(-(dis / self.consensus_tau) ** 2)
-                    tb = agree * tb + (1 - agree) * _smoothstep(0.4, 0.6, tb)
-                blended = (1 - tb)[None] * Iaw + tb[None] * Ibw
+                    switch = _seam_switch(tb, radius=max(1, round(H / 1800)))
+                    mix = torch.lerp(switch, tb, agree)
+                blended = torch.lerp(Iaw, Ibw, mix[None])
                 z = zone[y0:y1, x0:x1]
-                out[:, y0:y1, x0:x1] = torch.where(z[None], blended, out[:, y0:y1, x0:x1])
-        return out
+                # Fade in the correction at the edge of each flow zone.
+                strength = z * band[y0:y1] * _smoothstep(0.03, 0.08, tb_all[y0:y1, x0:x1])
+                base.lerp_(blended, strength[None])
+                if lens_detail is not None:
+                    da = warp(lens_detail[a][:, y0:y1, x0:x1], ga)
+                    db = warp(lens_detail[b][:, y0:y1, x0:x1], gb)
+                    # Keep the stereo-shared detail where the eyes already agree.
+                    # Switch to aligned detail if the warp or seam moved the edge.
+                    changed = _smoothstep(0.0, 1.0, fl.norm(dim=0))
+                    changed = torch.maximum(changed, _smoothstep(0.0, 0.1, (mix - tb).abs()))
+                    det[:, y0:y1, x0:x1].lerp_(torch.lerp(da, db, mix[None]), (strength * changed)[None])
 
-    def _intersect(self, inv, o, d, steps: int = 40, refine: int = 6, t_near: float = 120.0, t_far: float = 60000.0):
-        """First intersection of rays o + t d with the range-panorama surface |P| = D(P/|P|).
-        March outwards uniformly in inverse distance, stop at the first sign change of |P| - D, then
-        bisect. (A fixed-point iteration can converge to the background behind a near object for rays
-        that start off-centre, which tears near objects apart.)"""
-        shape = d.shape[:-1]
-        lo = torch.full(shape, t_near, device=DEV)
-        hi = torch.full(shape, t_far, device=DEV)
-        found = torch.zeros(shape, dtype=torch.bool, device=DEV)
-        prev_t = lo.clone()
-        u = torch.linspace(1.0 / t_near, 1.0 / t_far, steps, device=DEV)
+    def _intersect(self, inv, o, d, steps: int | None = None, refine: int = 6,
+                   t_near: float = 120.0, t_far: float = 60000.0):
+        """First surface along o + t*d. March AND bisect in inverse distance.
+
+        Linear bisection spent the same six iterations on the last 4.35–60 m
+        interval as on the first 3 mm. Inverse distance bounds the angular error
+        instead. The centre guide has no parallax and needs just one lookup.
+        """
+        if self.r == 0:
+            return self._lookup(inv, d).clamp(t_near, t_far)
+        u0, u1 = 1.0 / t_near, 1.0 / t_far
+        if steps is None:
+            # About one panorama texel of horizontal parallax per step at the equator.
+            steps = max(40, 1 + math.ceil(self.r * (u0 - u1) * inv.shape[-1] / (2 * math.pi)))
+        du = (u0 - u1) / (steps - 1)
+        padded = F.pad(inv, (1, 1, 0, 0), mode="circular")
+
+        def behind(v, u):
+            # P / t has the same direction as P, and |P / t| = u * range at a hit.
+            length = v.norm(dim=-1)
+            distance = self._lookup(padded, v / length[..., None], padded=True)
+            return length >= distance * u
+
+        # The first crossing wins, including when a ray exits the surface again.
+        far = torch.full_like(d[..., 0], u1)
+        found = torch.zeros_like(far, dtype=torch.bool)
         for k in range(steps):
-            t = 1.0 / float(u[k])
-            P = o + d * t
-            rP = P.norm(dim=-1)
-            f = rP - self._lookup(inv, P / rP[..., None])
-            hit = (~found) & (f >= 0)
-            lo = torch.where(hit, prev_t, lo)
-            hi = torch.where(hit, torch.full_like(hi, t), hi)
+            u = u0 - du * k
+            hit = ~found & behind(d + o * u, u)
+            far = torch.where(hit, u, far)
             found |= hit
-            prev_t = torch.full_like(prev_t, t)
-            if k % 8 == 7 and bool(found.all()):
+            if k % 16 == 15 and bool(found.all()):
                 break
-        lo = torch.where(found, lo, torch.full_like(lo, t_far))
+        near = torch.where(found, (far + du).clamp(max=u0), far)
         for _ in range(refine):
-            mid = 0.5 * (lo + hi)
-            P = o + d * mid[..., None]
-            rP = P.norm(dim=-1)
-            f = rP - self._lookup(inv, P / rP[..., None])
-            lo = torch.where(f < 0, mid, lo)
-            hi = torch.where(f < 0, hi, mid)
-        return torch.where(found, 0.5 * (lo + hi), torch.full_like(lo, t_far))
+            mid = 0.5 * (near + far)
+            hit = behind(d + o * mid[..., None], mid)
+            near = torch.where(hit, near, mid)
+            far = torch.where(hit, mid, far)
+        return 2.0 / (near + far)
 
-    def _lookup(self, inv, dirs):
+    def _lookup(self, inv, dirs, padded=False):
+        # Longitude wraps at the back-facing pair, even in a 180 degree output.
+        if not padded:
+            inv = F.pad(inv, (1, 1, 0, 0), mode="circular")
         lon = torch.atan2(dirs[..., 0], dirs[..., 2])
         lat = torch.asin((-dirs[..., 1]).clamp(-1, 1))
-        g = torch.stack([lon / math.pi, -lat / (math.pi / 2)], -1)[None]
+        scale = (inv.shape[-1] - 2) / (inv.shape[-1] * math.pi)
+        g = torch.stack([lon * scale, -lat / (math.pi / 2)], -1)[None]
         v = F.grid_sample(inv, g, mode="bilinear", padding_mode="border", align_corners=False)[0, 0]
         return 1000.0 / v.clamp(min=1e-3)
 
@@ -321,7 +437,8 @@ class OdsRenderer:
         rel = (nearest - dist) / dist             # < 0: something nearer than the point is in the way
         return _smoothstep(-0.25, -0.08, rel)
 
-    def _samples(self, streams, P, o, d, photometric=None, sigma=None, extra=None, track=True, tag="eye"):
+    def _samples(self, streams, P, o, d, photometric=None, sigma=None, extra=None, track=True, tag="eye",
+                 primary=None, native=None):
         """Yield (camera index, colour (3,h,w), weight (h,w), extra colour or None) for every camera that
         contributes; extra: optional second set of per-stream images (SR detail) sampled at the same points.
         Weights favour cameras whose centre lies close to the eye ray (little parallax error). Distances are
@@ -363,46 +480,54 @@ class OdsRenderer:
         costs = [perp * perp - qk * torch.log(e.clamp(min=1e-8)) for _, perp, *_r, e, _e0 in cand]
         best = torch.stack(costs).amin(0)
         wts = [torch.exp(-((cost - best) / s2).clamp(max=60)) * (c[5] > 0) for c, cost in zip(cand, costs)]
+        if native is not None:
+            # At the inner boundary only the eye's own lens may contribute, even in
+            # clipped highlights. Return to normal camera selection at the outer edge.
+            wts = [w if c[0].idx == primary else w * (1 - native) for c, w in zip(cand, wts)]
         wmax = torch.stack([w.amax() for w in wts]).tolist()                # again one sync for all
         for (cam, perp, gx, gy, theta, e, _e0), w, m in zip(cand, wts, wmax):
             if m < 1e-4:
                 continue
-            if self.footprint is not None:
-                c = self.FOOT_CELL
-                m = w > 1e-3
-                ix = (gx[m] / c).long().clamp_(0, 2 * TILE_W // c - 1)
-                iy = (gy[m] / c).long().clamp_(0, 2 * TILE_H // c - 1)
-                g = self.footprint.get(cam.idx)
-                if g is None:
-                    g = self.footprint[cam.idx] = torch.zeros((2 * TILE_H // c, 2 * TILE_W // c), dtype=torch.bool, device=DEV)
-                g[iy, ix] = True
-            if track:
-                self.used.add(cam.idx)
-                # share of the output where this camera carries real weight (for choosing which lenses
-                # a video-SR pre-pass needs); counted on the GPU, summed over the strips of a render
-                k = (tag, cam.idx)
-                cnt = (w > 0.05).sum()
-                self._wcount[k] = self._wcount[k] + cnt if k in self._wcount else cnt
-            grid = to_grid(gx, gy)[None]
-            img = F.grid_sample(streams[cam.stream][None], grid, mode="bicubic", padding_mode="border", align_corners=False)[0]
-            ext = None
-            if extra is not None:
-                ext = F.grid_sample(extra[cam.stream][None], grid, mode="bicubic", padding_mode="border", align_corners=False)[0]
-            # blown highlights: a clipped pixel says only "at least this bright". Prefer cameras that
-            # are not clipped there, and keep clipped areas neutral white instead of tinting them with
-            # this camera's colour/vignetting correction.
-            clip = _smoothstep(0.90, 0.985, img.amax(0))
-            w = w * (1.0 - 0.97 * clip)
-            if photometric is not None:
-                img, slope = photometric.apply(cam.idx, img, theta.clamp(max=math.radians(100)))
-                img = img + clip[None] * (img.amax(0, keepdim=True) - img)
-                if ext is not None:
-                    ext = ext * slope * (1.0 - clip[None])
-            keep = w[None] > 0
-            img = torch.where(keep, img, torch.zeros_like(img))   # no stray values outside coverage
+            yield cam.idx, *self._sample_camera(cam, gx, gy, theta, w, streams, photometric, extra, track, tag)
+
+    def _sample_camera(self, cam, gx, gy, theta, w, streams, photometric, extra, track=True, tag="eye"):
+        """Shared by direct and depth-projected rays, including SR crop and usage tracking."""
+        if self.footprint is not None:
+            c = self.FOOT_CELL
+            m = w > 1e-3
+            ix = (gx[m] / c).long().clamp_(0, 2 * TILE_W // c - 1)
+            iy = (gy[m] / c).long().clamp_(0, 2 * TILE_H // c - 1)
+            g = self.footprint.get(cam.idx)
+            if g is None:
+                g = self.footprint[cam.idx] = torch.zeros((2 * TILE_H // c, 2 * TILE_W // c), dtype=torch.bool, device=DEV)
+            g[iy, ix] = True
+        if track:
+            self.used.add(cam.idx)
+            # share of the output where this camera carries real weight (for choosing which lenses
+            # a video-SR pre-pass needs); counted on the GPU, summed over the strips of a render
+            k = (tag, cam.idx)
+            cnt = (w > 0.05).sum()
+            self._wcount[k] = self._wcount[k] + cnt if k in self._wcount else cnt
+        grid = to_grid(gx, gy)[None]
+        img = F.grid_sample(streams[cam.stream][None], grid, mode="bicubic", padding_mode="border", align_corners=False)[0]
+        ext = None
+        if extra is not None:
+            ext = F.grid_sample(extra[cam.stream][None], grid, mode="bicubic", padding_mode="border", align_corners=False)[0]
+        # blown highlights: a clipped pixel says only "at least this bright". Prefer cameras that
+        # are not clipped there, and keep clipped areas neutral white instead of tinting them with
+        # this camera's colour/vignetting correction.
+        clip = _smoothstep(0.90, 0.985, img.amax(0))
+        w = w * (1.0 - 0.97 * clip)
+        if photometric is not None:
+            img, slope = photometric.apply(cam.idx, img, theta.clamp(max=math.radians(100)))
+            img = img + clip[None] * (img.amax(0, keepdim=True) - img)
             if ext is not None:
-                ext = torch.where(keep, ext, torch.zeros_like(ext))
-            yield cam.idx, img, w, ext
+                ext = ext * slope * (1.0 - clip[None])
+        keep = w[None] > 0
+        img = torch.where(keep, img, torch.zeros_like(img))   # no stray values outside coverage
+        if ext is not None:
+            ext = torch.where(keep, ext, torch.zeros_like(ext))
+        return img, w, ext
 
 
 def _ring_neighbours(rig: Rig) -> set:

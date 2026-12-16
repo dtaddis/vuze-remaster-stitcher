@@ -98,7 +98,9 @@
         <button data-v="hq" title="Per-frame depth from 8 stereo pairs, depth-correct stereo in every direction, optical-flow seam alignment">Depth + flow</button><button data-v="basic" title="Fixed-distance blend, real time">Basic (fast)</button>
       </div>
       <div id="hqOpts">
-        <label class="row"><span>IPD</span><input type="range" id="ipd" min="40" max="80" step="1"><b id="ipdLbl"></b></label>
+        <label class="check"><input type="checkbox" id="nativePair" aria-describedby="pairHint"> Use real stereo pair at centre</label>
+        <p class="hint" id="pairHint"></p>
+        <label class="row"><span id="ipdTitle">IPD</span><input type="range" id="ipd" min="40" max="80" step="1"><b id="ipdLbl"></b></label>
         <label class="check"><input type="checkbox" id="flowRefine"> Optical-flow seam alignment</label>
       </div>
       <label class="row"><span>Calib.</span><select id="calibRefine" title="Lens calibration">
